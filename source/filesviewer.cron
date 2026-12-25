@@ -1,1 +1,1 @@
-30 4 * * * /usr/bin/php /usr/local/emhttp/plugins/filesviewer/include/filesviewer_recycle_cron.php > /dev/null 2>&1
+*/15 * * * * /usr/bin/php /usr/local/emhttp/plugins/filesviewer/include/filesviewer_recycle_cron.php > /dev/null 2>&1

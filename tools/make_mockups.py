@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ============================================================================
 # FILES VIEWER
-# Copyright (C) 2026 Lazaros Chalkidis
+# Copyright (C) 2026-27 Lazaros Chalkidis
 # License: GPLv3
 # =========================================================================
 
@@ -30,12 +30,12 @@ def text(x, y, t, fill=TXT, size=12, anchor='start', weight='normal'):
     return (f'<text x="{x}" y="{y}" fill="{fill}" font-size="{size}" '
             f'text-anchor="{anchor}" font-weight="{weight}">{esc(t)}</text>')
 
-def btn(x, y, label, w=None, colour=MID, on=True):
+def btn(x, y, label, w=None, colour=MID, on=True, size=9):
     w = w or (len(label) * 6.4 + 18)
     stroke = BORDER if on else 'rgba(255,255,255,.06)'
     fill = colour if on else 'rgba(255,255,255,.18)'
     return (box(x, y, w, 21, SURF2 if on else 'rgba(255,255,255,.02)', stroke, 3)
-            + text(x + w / 2, y + 14.5, label.upper(), fill, 9, 'middle', '600')), w
+            + text(x + w / 2, y + 14.5, label.upper(), fill, size, 'middle', '600')), w
 
 def folder(x, y, c=DIR):
     return (f'<path d="M{x} {y+2}h6l2 2h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H{x}a2 2 0 0 1-2-2V{y+4}'
@@ -63,19 +63,26 @@ DEFS = (f'<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth
 
 def toolbar(y, edit_on, ticked, x=14, w=752):
     out = box(x, y, w, 33, SURF, BORDER)
+    sel = edit_on and ticked > 0
+    left = [
+        ('Create', CREATE, edit_on), ('Rename', '#e0a93a', edit_on and ticked == 1),
+        ('Edit', EDIT, False), ('Move', '#b08ae8', sel), ('Copy', '#56a8e0', sel),
+        ('Owner', '#d072b5', sel), ('Permission', '#a3b0cc', sel),
+        ('Upload', '#3bb6a2', edit_on), ('Download', '#8a93f0', sel),
+        ('Compress', '#c9975f', sel), ('Search', MID, True), ('Favourites', MID, True),
+    ]
+    right = [('Recycle Bin', '#8fb84a', edit_on), ('Delete', DANGER, sel)]
     bx = x + 8
-    sel = ticked > 0
-    for label, colour, live in [
-        ('Create', CREATE, edit_on), ('Rename', EDIT, edit_on and ticked == 1),
-        ('Edit', EDIT, edit_on and sel), ('Move', '#b08ae8', edit_on and sel),
-        ('Copy', '#56a8e0', edit_on and sel), ('Owner', '#d072b5', edit_on and sel),
-        ('Permission', '#a3b0cc', edit_on and sel), ('Upload', '#3bb6a2', edit_on),
-    ]:
-        s, bw = btn(bx, y + 6, label, colour=colour, on=live)
-        out += s
-        bx += bw + 6
-    s, bw = btn(x + w - 74, y + 6, 'Delete', 66, DANGER, edit_on and sel)
-    out += s
+    for label, colour, live in left:
+        bw = len(label) * 5.4 + 10
+        out += btn(bx, y + 6, label, bw, colour, live, 8)[0]
+        bx += bw + 4
+    bx = x + w - 8
+    for label, colour, live in right:
+        bw = len(label) * 5.4 + 10
+        bx -= bw
+        out += btn(bx, y + 6, label, bw, colour, live, 8)[0]
+        bx -= 4
     return out
 
 def head(y, edit_on, x=14, w=752):
@@ -160,11 +167,11 @@ made.append(('02-preview-and-editing.svg', svg(780, 162, b, 'The eye icon switch
 
 b = DEFS
 b += toolbar(14, False, 0)
-b += note(22, 64, 'Preview only: everything is grey')
+b += note(22, 64, 'Preview only: all grey, except Search and Favourites')
 b += toolbar(76, True, 0)
-b += note(22, 126, 'Editing on, nothing ticked: still grey, they need to know which file')
+b += note(22, 126, 'Editing on, nothing ticked: Create, Upload and Recycle Bin. The rest need to know which file')
 b += toolbar(138, True, 2)
-b += note(22, 188, 'Editing on, two files ticked: live')
+b += note(22, 188, 'Editing on, two files ticked: live. Rename takes one file, Edit the one you have open')
 made.append(('03-what-wakes-the-buttons.svg', svg(780, 200, b, 'Buttons need editing switched on and a file ticked')))
 
 b = DEFS + head(14, True) + toolbar(60, True, 2) + rows(101, FILES, True, ticks=(1, 2))
@@ -184,9 +191,11 @@ b += note(26, 182, 'The layout icon at the top right slides the folder list in a
 made.append(('05-one-pane-or-two.svg', svg(780, 196, b, 'The single pane and the split view')))
 
 b = DEFS
-b += box(14, 14, 752, 112, SURF, BORDER)
+b += box(14, 14, 752, 156, SURF, BORDER)
 b += text(28, 34, 'Recycle Bin', TXT, 12, weight='600')
-b += text(28, 52, 'this share', MUTED, 10)
+b += text(28, 50, 'Items older than 30 days are emptied automatically.', MUTED, 10)
+b += btn(598, 22, 'This share', 76, ACCENT)[0]
+b += btn(674, 22, 'All shares', 78, MID)[0]
 for i, (name, when) in enumerate([('notes.txt', '2 hours ago  ·  1 item  ·  2 KB'),
                                   ('old-poster.jpg', 'yesterday  ·  1 item  ·  340 KB')]):
     ry = 62 + i * 30
@@ -194,41 +203,42 @@ for i, (name, when) in enumerate([('notes.txt', '2 hours ago  ·  1 item  ·  2 
     b += page(38, ry + 5, DIM)
     b += text(64, ry + 17, name, TXT, 11.5)
     b += text(180, ry + 17, when, DIM, 10)
-    s1, w1 = btn(600, ry + 2.5, 'Restore', 68, ACCENT)
-    s2, _ = btn(676, ry + 2.5, 'Delete', 66, DANGER)
-    b += s1 + s2
-b += note(26, 146, 'Off by default, and it only catches deletes made here.')
-made.append(('06-recycle-bin.svg', svg(780, 160, b, 'The recycle bin, with restore and permanent delete')))
+    b += btn(566, ry + 2.5, 'Restore', 68, TXT)[0]
+    b += btn(638, ry + 2.5, 'Delete forever', 110, DANGER)[0]
+b += text(28, 150, '2 events  ·  342 KB', MUTED, 10)
+b += btn(618, 136, 'Empty Recycle Bin', 134, DANGER)[0]
+b += note(26, 190, 'Off by default, and it only catches deletes made here.')
+made.append(('06-recycle-bin.svg', svg(780, 204, b, 'The recycle bin, with restore and permanent delete')))
 
 b = DEFS
-b += box(14, 14, 752, 32, SURF, BORDER)
-b += text(28, 34, 'Path:  mnt / cache / appdata', MID, 11)
-star = 'M700 20l3 6.1 6.7 1-4.9 4.7 1.2 6.6-6-3.1-6 3.1 1.2-6.6-4.9-4.7 6.7-1z'
-b += f'<path d="{star}" fill="{ACCENT}" stroke="{ACCENT}" stroke-width="1.4" stroke-linejoin="round"/>'
-b += box(14, 54, 250, 86, SURF2, BORDER2)
-b += text(28, 74, 'Add appdata', ACCENT, 11)
-b += f'<path d="M22 82h234" stroke="{BORDER}"/>'
+b += btn(14, 18, 'Favourites \u25be', 100)[0]
+b += box(14, 43, 236, 82, SURF2, BORDER2)
 for i, (n, d) in enumerate([('Media', True), ('isos', True), ('notes.txt', False)]):
-    ry = 88 + i * 18
-    b += (folder(28, ry - 8) if d else page(28, ry - 9))
-    b += text(52, ry, n, TXT, 11)
-b += arrow(560, 84, 694, 38)
-b += note(300, 100, 'The star pins whatever the path bar points at.')
-made.append(('07-favourites.svg', svg(780, 154, b, 'Pinning a folder with the star, and the favourites menu')))
+    ry = 63 + i * 24
+    b += folder(28, ry - 12) if d else page(29, ry - 14)
+    b += text(56, ry, n, TXT, 11)
+b += box(290, 14, 476, 32, SURF, BORDER)
+b += text(304, 34, 'Path:  mnt / cache / appdata', MID, 11)
+star = 'M744 20l3 6.1 6.7 1-4.9 4.7 1.2 6.6-6-3.1-6 3.1 1.2-6.6-4.9-4.7 6.7-1z'
+b += f'<path d="{star}" fill="{ACCENT}" stroke="{ACCENT}" stroke-width="1.4" stroke-linejoin="round"/>'
+b += arrow(610, 84, 736, 44)
+b += note(290, 100, 'The star pins whatever the path bar points at.')
+b += note(290, 118, 'The button lists what you pinned, a click goes there.')
+made.append(('07-favourites.svg', svg(780, 140, b, 'Pinning a folder with the star, and the favourites menu')))
 
 b = DEFS
 b += box(14, 14, 752, 128, SURF, BORDER)
 b += text(28, 34, 'Space usage', TXT, 12, weight='600')
 b += text(112, 34, '·  cache', MUTED, 11)
-for i, (n, size, pct) in enumerate([('appdata', '50.0 GB', 1.0), ('system', '3.1 GB', 0.062),
-                                    ('domains', '1.2 GB', 0.024)]):
+for i, (n, size, bar, pct) in enumerate([('appdata', '50.0 GB', 1.0, 92), ('system', '3.1 GB', 0.062, 6),
+                                         ('domains', '1.2 GB', 0.024, 2)]):
     ry = 48 + i * 30
     b += box(26, ry, 728, 26, SURF2, BORDER, 3)
-    b += f'<rect x="26" y="{ry}" width="{int(728*pct)}" height="26" rx="3" fill="{ACCENT}" opacity=".16"/>'
+    b += f'<rect x="26" y="{ry}" width="{int(728*bar)}" height="26" rx="3" fill="{ACCENT}" opacity=".16"/>'
     b += folder(38, ry + 6)
     b += text(64, ry + 17, n, TXT, 11.5)
     b += text(660, ry + 17, size, MID, 11, 'end')
-    b += text(742, ry + 17, f'{int(pct*100)}%', DIM, 10, 'end')
+    b += text(742, ry + 17, f'{pct}%', DIM, 10, 'end')
 b += note(26, 162, 'Reads every file underneath, so it is off until you turn it on.')
 made.append(('08-folder-sizes.svg', svg(780, 176, b, 'Space usage, ranking what a folder holds')))
 

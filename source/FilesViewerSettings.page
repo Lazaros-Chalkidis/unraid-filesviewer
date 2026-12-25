@@ -5,15 +5,17 @@ Title="Files Viewer Settings"
 <?php
 /* ============================================================================
    FILES VIEWER
-   Copyright (C) 2026 Lazaros Chalkidis
+   Copyright (C) 2026-27 Lazaros Chalkidis
    License: GPLv3
    ========================================================================= */
 
 require_once '/usr/local/emhttp/plugins/dynamix/include/Helpers.php';
+require_once '/usr/local/emhttp/plugins/filesviewer/include/filesviewer_api.php';
+require_once '/usr/local/emhttp/plugins/filesviewer/include/filesviewer_i18n.php';
 
 const FV_PLUGIN   = 'filesviewer';
 const FV_CFG_FILE = '/boot/config/plugins/filesviewer/filesviewer.cfg';
-if (function_exists('parse_plugin')) parse_plugin('filesviewer');
+$fv_lang = fv_i18n_init($locale ?? ($_SESSION['locale'] ?? ''));
 
 $yn = static fn($v, $d = '0') => ((string)($v ?? $d) === '1') ? '1' : '0';
 
@@ -24,13 +26,13 @@ $one_of = static function($v, array $allowed, string $default): string {
 
 $write_cfg = static function(string $ini): string {
     $dir = dirname(FV_CFG_FILE);
-    if (!is_dir($dir) && !@mkdir($dir, 0755, true)) return _('Settings were not saved: the folder on the flash drive could not be created.');
+    if (!is_dir($dir) && !@mkdir($dir, 0755, true)) return fv_t('Settings were not saved: the folder on the flash drive could not be created.');
     if (is_file(FV_CFG_FILE) && @file_get_contents(FV_CFG_FILE) === $ini) return '';
 
     $tmp = FV_CFG_FILE . '.tmp';
     if (@file_put_contents($tmp, $ini) !== strlen($ini) || !@rename($tmp, FV_CFG_FILE)) {
         @unlink($tmp);
-        return _('Settings were not saved. Check that the flash drive is mounted and writable.');
+        return fv_t('Settings were not saved. Check that the flash drive is mounted and writable.');
     }
     @chmod(FV_CFG_FILE, 0644);
     return '';
@@ -51,6 +53,7 @@ if (isset($_POST['#apply'])) {
     $new_cfg['FV_TEXT_CAP_KB']   = $one_of($_POST['FV_TEXT_CAP_KB'] ?? '2048', ['256','512','1024','2048','5120','10240'], '2048');
     $new_cfg['FV_MD_RENDER']     = $yn($_POST['FV_MD_RENDER'] ?? '1', '1');
     $new_cfg['FV_BTN_COLORS']    = $yn($_POST['FV_BTN_COLORS'] ?? '1', '1');
+    $new_cfg['FV_BTN_LABELS']    = $yn($_POST['FV_BTN_LABELS'] ?? '0', '0');
     $new_cfg['FV_SPACE']         = $yn($_POST['FV_SPACE'] ?? '0', '0');
     $new_cfg['FV_IMG_MAX_MB']    = $one_of($_POST['FV_IMG_MAX_MB'] ?? '50', ['10','25','50','100','250'], '50');
     $new_cfg['FV_ARCHIVE_MAX']   = $one_of($_POST['FV_ARCHIVE_MAX'] ?? '1000', ['200','500','1000','2500','5000'], '1000');
@@ -84,6 +87,7 @@ $def = [
     'FV_TEXT_CAP_KB'   => '2048',
     'FV_MD_RENDER'     => '1',
     'FV_BTN_COLORS'    => '1',
+    'FV_BTN_LABELS'    => '0',
     'FV_SPACE'         => '0',
     'FV_IMG_MAX_MB'    => '50',
     'FV_ARCHIVE_MAX'   => '1000',
@@ -96,17 +100,12 @@ $def = [
 ];
 $cfg += $def;
 
-$dynamix_cfg  = @parse_ini_file('/boot/config/plugins/dynamix/dynamix.cfg', true);
-$unraid_theme = $dynamix_cfg['display']['theme'] ?? '';
-if ($cfg['FV_PALETTE'] === 'dark')  $unraid_theme = 'black';
-if ($cfg['FV_PALETTE'] === 'light') $unraid_theme = 'white';
-$fv_theme     = in_array($unraid_theme, ['black','white','azure','gray'], true) ? $unraid_theme : 'black';
-$fv_light     = in_array($fv_theme, ['white','azure'], true);
-$themeClass   = ' fv-theme-' . $fv_theme;
-$lightClass   = $fv_light ? ' fv-light' : '';
-$rootClasses  = $themeClass . $lightClass;
-$fv_lang      = substr((string)($locale ?? ($_SESSION['locale'] ?? '')), 0, 2);
-$langAttr     = $fv_lang !== '' ? ' lang="' . htmlspecialchars($fv_lang, ENT_QUOTES) . '"' : '';
+$fv_theme    = FilesViewerEndpoint::theme($cfg['FV_PALETTE']);
+$fv_light    = in_array($fv_theme, ['white','azure'], true);
+$themeClass  = ' fv-theme-' . $fv_theme;
+$lightClass  = $fv_light ? ' fv-light' : '';
+$rootClasses = $themeClass . $lightClass;
+$langAttr    = $fv_lang !== '' ? ' lang="' . $fv_lang . '"' : '';
 
 $plugin_version = '';
 $_pvFile = '/usr/local/emhttp/plugins/filesviewer/VERSION';
@@ -126,33 +125,33 @@ $sel = static fn($a, $b) => ((string)$a === (string)$b) ? ' selected' : '';
 ?>
 
 <link rel="stylesheet" type="text/css" href="/plugins/filesviewer/css/settings.css?v=<?= rawurlencode($plugin_version) ?>">
-<script></script>
+<?= fv_i18n_script('?v=' . rawurlencode($plugin_version)) ?>
 
 <form name="filesviewer_settings" method="post" class="filesviewer-settings<?= $rootClasses ?>"<?= $langAttr ?> autocomplete="off">
 
 <?php
 $toggle = function($name, $val, $default = '1', $onLabel = null, $offLabel = null) {
-    $onLabel  = $onLabel  ?? _('Enabled');
-    $offLabel = $offLabel ?? _('Disabled');
+    $onLabel  = htmlspecialchars($onLabel  ?? fv_t('Enabled'),  ENT_QUOTES);
+    $offLabel = htmlspecialchars($offLabel ?? fv_t('Disabled'), ENT_QUOTES);
     $isOn = ((string)($val ?? $default)) === '1';
     return '<input type="hidden" name="' . $name . '" value="' . ($isOn ? '1' : '0') . '">'
         . '<label class="fv-toggle"><input type="checkbox" data-fv-toggle="' . $name . '"' . ($isOn ? ' checked' : '') . '>'
         . '<span class="fv-toggle-track"></span></label>'
         . '<span class="fv-toggle-txt ' . ($isOn ? 'on' : 'off') . '"'
-        . ' data-on="'  . htmlspecialchars($onLabel,  ENT_QUOTES) . '"'
-        . ' data-off="' . htmlspecialchars($offLabel, ENT_QUOTES) . '">'
+        . ' data-on="' . $onLabel . '" data-off="' . $offLabel . '">'
         . ($isOn ? $onLabel : $offLabel) . '</span>';
 };
+$strong = ['strong' => '<b>', 'end' => '</b>'];
 $toggleShow = function($name, $val, $default = '1') use ($toggle) {
-    return $toggle($name, $val, $default, _('Show'), _('Hide'));
+    return $toggle($name, $val, $default, fv_t('Show'), fv_t('Hide'));
 };
 ?>
 
 <div class="fv-page-head">
   <img src="/plugins/filesviewer/img/filesviewer.png" class="fv-page-head__icon" alt="">
   <div>
-    <div class="fv-page-head__title">Files Viewer<span class="fv-page-head__suite"><?=_('part of VIEWERS Suite')?></span></div>
-    <div class="fv-page-head__desc"><?=_('A file browser for your Unraid shares and disks')?></div>
+    <div class="fv-page-head__title">Files Viewer<span class="fv-page-head__suite"><?=fv_e('part of VIEWERS Suite')?></span></div>
+    <div class="fv-page-head__desc"><?=fv_e('A file browser for your Unraid shares and disks')?></div>
   </div>
 </div>
 
@@ -160,41 +159,41 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec" id="fvSecBrowsing">
     <div class="fv-sec-hd">
-      <span><?=_('Browsing')?></span>
-      <span class="fv-pill"><?=_('Where Files Viewer can look')?></span>
+      <span><?=fv_e('Browsing')?></span>
+      <span class="fv-pill"><?=fv_e('Where Files Viewer can look')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Show hidden files')?></div>
+        <div class="fv-r-label"><?=fv_e('Show hidden files')?></div>
         <div class="fv-r-field">
           <?= $toggleShow('FV_SHOW_HIDDEN', $cfg['FV_SHOW_HIDDEN'], '0') ?>
-          <span class="fv-r-desc"><?=_('Include dotfiles and dot-folders in the listing')?></span>
+          <span class="fv-r-desc"><?=fv_e('Include dotfiles and dot-folders in the listing')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Folders first')?></div>
+        <div class="fv-r-label"><?=fv_e('Folders first')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_FOLDERS_FIRST', $cfg['FV_FOLDERS_FIRST'], '1', _('On'), _('Off')) ?>
-          <span class="fv-r-desc"><?=_('List folders above files regardless of sort order')?></span>
+          <?= $toggle('FV_FOLDERS_FIRST', $cfg['FV_FOLDERS_FIRST'], '1', fv_t('On'), fv_t('Off')) ?>
+          <span class="fv-r-desc"><?=fv_e('List folders above files regardless of sort order')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Remember last folder')?></div>
+        <div class="fv-r-label"><?=fv_e('Remember last folder')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_REMEMBER', $cfg['FV_REMEMBER'], '1', _('On'), _('Off')) ?>
-          <span class="fv-r-desc"><?=_('Reopen the tool at the folder you were last browsing')?></span>
+          <?= $toggle('FV_REMEMBER', $cfg['FV_REMEMBER'], '1', fv_t('On'), fv_t('Off')) ?>
+          <span class="fv-r-desc"><?=fv_e('Reopen the tool at the folder you were last browsing')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Open in')?></div>
+        <div class="fv-r-label"><?=fv_e('Open in')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_EDIT_DEFAULT', $cfg['FV_EDIT_DEFAULT'], '0', _('Editing'), _('Preview only')) ?>
-          <span class="fv-r-desc"><?=_('Editing opens the tool with the write actions already live. Preview only keeps them behind the pencil at the top right until you click it')?></span>
+          <?= $toggle('FV_EDIT_DEFAULT', $cfg['FV_EDIT_DEFAULT'], '0', fv_t('Editing'), fv_t('Preview only')) ?>
+          <span class="fv-r-desc"><?=fv_e('Editing opens the tool with the write actions already live. Preview only keeps them behind the pencil at the top right until you click it')?></span>
         </div>
       </div>
 
@@ -203,43 +202,43 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec closed" id="fvSecSorting">
     <div class="fv-sec-hd">
-      <span><?=_('Sorting')?></span>
-      <span class="fv-pill"><?=_('Default order of the listing')?></span>
+      <span><?=fv_e('Sorting')?></span>
+      <span class="fv-pill"><?=fv_e('Default order of the listing')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Sort by')?></div>
+        <div class="fv-r-label"><?=fv_e('Sort by')?></div>
         <div class="fv-r-field">
           <select name="FV_SORT" class="fv-select">
-            <option value="name"<?= $sel($cfg['FV_SORT'], 'name') ?>><?=_('Name - Default')?></option>
-            <option value="size"<?= $sel($cfg['FV_SORT'], 'size') ?>><?=_('Size')?></option>
-            <option value="modified"<?= $sel($cfg['FV_SORT'], 'modified') ?>><?=_('Modified')?></option>
+            <option value="name"<?= $sel($cfg['FV_SORT'], 'name') ?>><?=fv_e('Name - Default')?></option>
+            <option value="size"<?= $sel($cfg['FV_SORT'], 'size') ?>><?=fv_e('Size')?></option>
+            <option value="modified"<?= $sel($cfg['FV_SORT'], 'modified') ?>><?=fv_e('Modified')?></option>
           </select>
-          <span class="fv-r-desc"><?=_('Which field decides the order of entries. Clicking a column header in the table view overrides this for that browser')?></span>
+          <span class="fv-r-desc"><?=fv_e('Which field decides the order of entries. Clicking a column header in the table view overrides this for that browser')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Direction')?></div>
+        <div class="fv-r-label"><?=fv_e('Direction')?></div>
         <div class="fv-r-field">
           <select name="FV_SORT_DIR" class="fv-select">
-            <option value="asc"<?= $sel($cfg['FV_SORT_DIR'], 'asc') ?>><?=_('Ascending - Default')?></option>
-            <option value="desc"<?= $sel($cfg['FV_SORT_DIR'], 'desc') ?>><?=_('Descending')?></option>
+            <option value="asc"<?= $sel($cfg['FV_SORT_DIR'], 'asc') ?>><?=fv_e('Ascending - Default')?></option>
+            <option value="desc"<?= $sel($cfg['FV_SORT_DIR'], 'desc') ?>><?=fv_e('Descending')?></option>
           </select>
-          <span class="fv-r-desc"><?=_('Ascending or descending order')?></span>
+          <span class="fv-r-desc"><?=fv_e('Ascending or descending order')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Permissions format')?></div>
+        <div class="fv-r-label"><?=fv_e('Permissions format')?></div>
         <div class="fv-r-field">
           <select name="FV_PERMS_FORMAT" class="fv-select">
-            <option value="octal"<?= $sel($cfg['FV_PERMS_FORMAT'], 'octal') ?>><?=_('Octal - 750')?></option>
-            <option value="symbolic"<?= $sel($cfg['FV_PERMS_FORMAT'], 'symbolic') ?>><?=_('Symbolic - drwxr-xr-x')?></option>
+            <option value="octal"<?= $sel($cfg['FV_PERMS_FORMAT'], 'octal') ?>><?=fv_e('Octal - 750')?></option>
+            <option value="symbolic"<?= $sel($cfg['FV_PERMS_FORMAT'], 'symbolic') ?>><?=fv_e('Symbolic - drwxr-xr-x')?></option>
           </select>
-          <span class="fv-r-desc"><?=_('How permissions are shown in the listing and the file card')?></span>
+          <span class="fv-r-desc"><?=fv_e('How permissions are shown in the listing and the file card')?></span>
         </div>
       </div>
 
@@ -248,29 +247,40 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec closed" id="fvSecAppearance">
     <div class="fv-sec-hd">
-      <span><?=_('Appearance')?></span>
-      <span class="fv-pill"><?=_('How the tool page looks')?></span>
+      <span><?=fv_e('Appearance')?></span>
+      <span class="fv-pill"><?=fv_e('How the tool page looks')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Action buttons')?></div>
+        <div class="fv-r-label"><?=fv_e('Button labels')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_BTN_COLORS', $cfg['FV_BTN_COLORS'], '1', _('Coloured'), _('Plain')) ?>
-          <span class="fv-r-desc"><?=_('Coloured keeps a different colour for each button in the bar. Plain drops the colours and leaves them all looking the same. Delete and Recycle Bin stay coloured either way')?></span>
+          <select name="FV_BTN_LABELS" class="fv-select">
+            <option value="0"<?= $sel($cfg['FV_BTN_LABELS'], '0') ?>><?=fv_e('Icons only - Default')?></option>
+            <option value="1"<?= $sel($cfg['FV_BTN_LABELS'], '1') ?>><?=fv_e('Icons and words')?></option>
+          </select>
+          <span class="fv-r-desc"><?=fv_e('What the buttons of the bar show. With icons only, the word appears in a small popup when the pointer is on the button')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Palette')?></div>
+        <div class="fv-r-label"><?=fv_e('Action buttons')?></div>
+        <div class="fv-r-field">
+          <?= $toggle('FV_BTN_COLORS', $cfg['FV_BTN_COLORS'], '1', fv_t('Coloured'), fv_t('Plain')) ?>
+          <span class="fv-r-desc"><?=fv_e('Coloured keeps a different colour for each button in the bar. Plain drops the colours and leaves them all looking the same. Delete and Recycle Bin stay coloured either way')?></span>
+        </div>
+      </div>
+
+      <div class="fv-r">
+        <div class="fv-r-label"><?=fv_e('Palette')?></div>
         <div class="fv-r-field">
           <select name="FV_PALETTE" class="fv-select">
-            <option value="auto"<?= $sel($cfg['FV_PALETTE'], 'auto') ?>><?=_('Follow the Unraid theme')?></option>
-            <option value="dark"<?= $sel($cfg['FV_PALETTE'], 'dark') ?>><?=_('Dark')?></option>
-            <option value="light"<?= $sel($cfg['FV_PALETTE'], 'light') ?>><?=_('Light')?></option>
+            <option value="auto"<?= $sel($cfg['FV_PALETTE'], 'auto') ?>><?=fv_e('Follow the Unraid theme')?></option>
+            <option value="dark"<?= $sel($cfg['FV_PALETTE'], 'dark') ?>><?=fv_e('Dark')?></option>
+            <option value="light"<?= $sel($cfg['FV_PALETTE'], 'light') ?>><?=fv_e('Light')?></option>
           </select>
-          <span class="fv-r-desc"><?=_('The plugin follows the theme chosen in Display Settings. A custom theme changes how the page looks without changing that setting, so pick Dark or Light to match what you actually see')?></span>
+          <span class="fv-r-desc"><?=fv_e('The plugin follows the theme chosen in Display Settings. A custom theme changes how the page looks without changing that setting, so pick Dark or Light to match what you actually see')?></span>
         </div>
       </div>
 
@@ -279,56 +289,56 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec closed" id="fvSecPreview">
     <div class="fv-sec-hd">
-      <span><?=_('Preview')?></span>
-      <span class="fv-pill"><?=_('Inline preview limits')?></span>
+      <span><?=fv_e('Preview')?></span>
+      <span class="fv-pill"><?=fv_e('Inline preview limits')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Render markdown')?></div>
+        <div class="fv-r-label"><?=fv_e('Render markdown')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_MD_RENDER', $cfg['FV_MD_RENDER'], '1', _('Rendered'), _('Source')) ?>
-          <span class="fv-r-desc"><?=_('Show .md files formatted. Off shows the raw source with highlighting')?></span>
+          <?= $toggle('FV_MD_RENDER', $cfg['FV_MD_RENDER'], '1', fv_t('Rendered'), fv_t('Source')) ?>
+          <span class="fv-r-desc"><?=fv_e('Show .md files formatted. Off shows the raw source with highlighting')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Text preview limit')?></div>
+        <div class="fv-r-label"><?=fv_e('Text preview limit')?></div>
         <div class="fv-r-field">
-          <?php $capLabels = ['256'=>'256 KB','512'=>'512 KB','1024'=>'1 MB','2048'=>'2 MB - ' . _('Default'),'5120'=>'5 MB','10240'=>'10 MB']; ?>
+          <?php $capLabels = ['256'=>'256 KB','512'=>'512 KB','1024'=>'1 MB','2048'=>'2 MB - ' . fv_e('Default'),'5120'=>'5 MB','10240'=>'10 MB']; ?>
           <select name="FV_TEXT_CAP_KB" class="fv-select">
             <?php foreach ($capLabels as $kb => $lbl): ?>
               <option value="<?= $kb ?>"<?= $sel((string)$cfg['FV_TEXT_CAP_KB'], $kb) ?>><?= $lbl ?></option>
             <?php endforeach; ?>
           </select>
-          <span class="fv-r-desc"><?=_('How much of a text or code file to load. Larger files show the first part only. Editing always stops at 2 MB, whatever this is set to')?></span>
+          <span class="fv-r-desc"><?=fv_e('How much of a text or code file to load. Larger files show the first part only. Editing always stops at 2 MB, whatever this is set to')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Inline image limit')?></div>
+        <div class="fv-r-label"><?=fv_e('Inline image limit')?></div>
         <div class="fv-r-field">
-          <?php $imgLabels = ['10'=>'10 MB','25'=>'25 MB','50'=>'50 MB - ' . _('Default'),'100'=>'100 MB','250'=>'250 MB']; ?>
+          <?php $imgLabels = ['10'=>'10 MB','25'=>'25 MB','50'=>'50 MB - ' . fv_e('Default'),'100'=>'100 MB','250'=>'250 MB']; ?>
           <select name="FV_IMG_MAX_MB" class="fv-select">
             <?php foreach ($imgLabels as $mb => $lbl): ?>
               <option value="<?= $mb ?>"<?= $sel((string)$cfg['FV_IMG_MAX_MB'], $mb) ?>><?= $lbl ?></option>
             <?php endforeach; ?>
           </select>
-          <span class="fv-r-desc"><?=_('Images larger than this show their details instead of loading inline')?></span>
+          <span class="fv-r-desc"><?=fv_e('Images larger than this show their details instead of loading inline')?></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Archive listing limit')?></div>
+        <div class="fv-r-label"><?=fv_e('Archive listing limit')?></div>
         <div class="fv-r-field">
-          <?php $archLabels = ['200'=>sprintf(_('%s entries'), 200),'500'=>sprintf(_('%s entries'), 500),'1000'=>sprintf(_('%s entries'), 1000) . ' - ' . _('Default'),'2500'=>sprintf(_('%s entries'), 2500),'5000'=>sprintf(_('%s entries'), 5000)]; ?>
+          <?php $archLabels = ['200'=>fv_e('{count} entries', ['count' => 200]),'500'=>fv_e('{count} entries', ['count' => 500]),'1000'=>fv_e('{count} entries', ['count' => 1000]) . ' - ' . fv_e('Default'),'2500'=>fv_e('{count} entries', ['count' => 2500]),'5000'=>fv_e('{count} entries', ['count' => 5000])]; ?>
           <select name="FV_ARCHIVE_MAX" class="fv-select">
             <?php foreach ($archLabels as $n => $lbl): ?>
               <option value="<?= $n ?>"<?= $sel((string)$cfg['FV_ARCHIVE_MAX'], $n) ?>><?= $lbl ?></option>
             <?php endforeach; ?>
           </select>
-          <span class="fv-r-desc"><?=_('Maximum number of entries listed inside an archive')?></span>
+          <span class="fv-r-desc"><?=fv_e('Maximum number of entries listed inside an archive')?></span>
         </div>
       </div>
 
@@ -337,17 +347,17 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec closed" id="fvSecMedia">
     <div class="fv-sec-hd">
-      <span><?=_('Media')?></span>
-      <span class="fv-pill"><?=_('Playback')?></span>
+      <span><?=fv_e('Media')?></span>
+      <span class="fv-pill"><?=fv_e('Playback')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Autoplay media')?></div>
+        <div class="fv-r-label"><?=fv_e('Autoplay media')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_AUTOPLAY', $cfg['FV_AUTOPLAY'], '0', _('On'), _('Off')) ?>
-          <span class="fv-r-desc"><?=_('Start audio and video automatically when opened. Off is recommended')?></span>
+          <?= $toggle('FV_AUTOPLAY', $cfg['FV_AUTOPLAY'], '0', fv_t('On'), fv_t('Off')) ?>
+          <span class="fv-r-desc"><?=fv_e('Start audio and video automatically when opened. Off is recommended')?></span>
         </div>
       </div>
 
@@ -356,17 +366,17 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec closed" id="fvSecSpace">
     <div class="fv-sec-hd">
-      <span><?=_('Space analysis')?></span>
-      <span class="fv-pill"><?=_('Folder size scanning')?></span>
+      <span><?=fv_e('Space analysis')?></span>
+      <span class="fv-pill"><?=fv_e('Folder size scanning')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Space button')?></div>
+        <div class="fv-r-label"><?=fv_e('Space button')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_SPACE', $cfg['FV_SPACE'], '0', _('Shown'), _('Hidden')) ?>
-          <span class="fv-r-desc fv-r-desc--warn"><i class="fa fa-info-circle" aria-hidden="true"></i><span><?=_('Shows the Space button in the bar. It reads every file under the folder you point it at, which on a share with hundreds of thousands of files <b>runs for many minutes</b>')?></span></span>
+          <?= $toggle('FV_SPACE', $cfg['FV_SPACE'], '0', fv_t('Shown'), fv_t('Hidden')) ?>
+          <span class="fv-r-desc fv-r-desc--warn"><i class="fa fa-info-circle" aria-hidden="true"></i><span><?=fv_h('Shows the Space button in the bar. It reads every file under the folder you point it at, which on a share with hundreds of thousands of files {strong}runs for many minutes{end}', $strong)?></span></span>
         </div>
       </div>
 
@@ -375,17 +385,17 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec closed" id="fvSecNotify">
     <div class="fv-sec-hd">
-      <span><?=_('Notifications')?></span>
-      <span class="fv-pill"><?=_('Long running jobs')?></span>
+      <span><?=fv_e('Notifications')?></span>
+      <span class="fv-pill"><?=fv_e('Long running jobs')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Job notifications')?></div>
+        <div class="fv-r-label"><?=fv_e('Job notifications')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_NOTIFY', $cfg['FV_NOTIFY'], '1', _('On'), _('Off')) ?>
-          <span class="fv-r-desc"><?=_('Sends an Unraid notification when a copy, move, extract, compress or checksum runs longer than a minute, so you can leave the page and still learn how it ended')?></span>
+          <?= $toggle('FV_NOTIFY', $cfg['FV_NOTIFY'], '1', fv_t('On'), fv_t('Off')) ?>
+          <span class="fv-r-desc"><?=fv_e('Sends an Unraid notification when a copy, move, delete, extract, compress, checksum or change of owner or permissions runs longer than a minute, so you can leave the page and still learn how it ended')?></span>
         </div>
       </div>
 
@@ -394,29 +404,29 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
 
   <div class="fv-sec closed" id="fvSecRecycle">
     <div class="fv-sec-hd">
-      <span><?=_('Recycle bin')?></span>
-      <span class="fv-pill"><?=_('Safety net for deletes')?></span>
+      <span><?=fv_e('Recycle bin')?></span>
+      <span class="fv-pill"><?=fv_e('Safety net for deletes')?></span>
       <span class="fv-sec-arrow">&#9650;</span>
     </div>
     <div class="fv-sec-bd">
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Recycle bin')?></div>
+        <div class="fv-r-label"><?=fv_e('Recycle bin')?></div>
         <div class="fv-r-field">
-          <?= $toggle('FV_RECYCLE', $cfg['FV_RECYCLE'], '0', _('On'), _('Off')) ?>
-          <span class="fv-r-desc fv-r-desc--warn"><i class="fa fa-info-circle" aria-hidden="true"></i><span><?=_('Deletes made in Files Viewer move to a per share recycle bin. <b>Deletions over SMB or by other tools are not covered.</b> Off deletes permanently')?></span></span>
+          <?= $toggle('FV_RECYCLE', $cfg['FV_RECYCLE'], '0', fv_t('On'), fv_t('Off')) ?>
+          <span class="fv-r-desc fv-r-desc--warn"><i class="fa fa-info-circle" aria-hidden="true"></i><span><?=fv_h('Deletes made in Files Viewer move to a per share recycle bin. {strong}Deletions over SMB or by other tools are not covered.{end} Off deletes permanently', $strong)?></span></span>
         </div>
       </div>
 
       <div class="fv-r">
-        <div class="fv-r-label"><?=_('Auto empty')?></div>
+        <div class="fv-r-label"><?=fv_e('Auto empty')?></div>
         <div class="fv-r-field">
           <select name="FV_RECYCLE_DAYS" class="fv-select">
-            <option value="30"<?= $sel($cfg['FV_RECYCLE_DAYS'], '30') ?>><?=_('After 30 days - Default')?></option>
-            <option value="60"<?= $sel($cfg['FV_RECYCLE_DAYS'], '60') ?>><?=_('After 60 days')?></option>
-            <option value="never"<?= $sel($cfg['FV_RECYCLE_DAYS'], 'never') ?>><?=_('Never')?></option>
+            <option value="30"<?= $sel($cfg['FV_RECYCLE_DAYS'], '30') ?>><?=fv_e('After 30 days - Default')?></option>
+            <option value="60"<?= $sel($cfg['FV_RECYCLE_DAYS'], '60') ?>><?=fv_e('After 60 days')?></option>
+            <option value="never"<?= $sel($cfg['FV_RECYCLE_DAYS'], 'never') ?>><?=fv_e('Never')?></option>
           </select>
-          <span class="fv-r-desc"><?=_('Items older than this are removed from the recycle bin automatically. Never keeps them until you empty the bin yourself')?></span>
+          <span class="fv-r-desc"><?=fv_e('Items older than this are removed from the recycle bin automatically, also while it is switched off. No disk is woken for it, the bin of a sleeping disk waits until the disk is in use. Never keeps them until you empty the bin yourself')?></span>
         </div>
       </div>
 
@@ -428,14 +438,14 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
   <?php endif; ?>
 
   <div class="fv-actions-bar">
-    <button type="submit" name="#apply" value="apply" id="fvApplyBtn" class="fv-action-btn fv-action-btn--apply" title="<?=_('Save settings')?>">
-      <i class="fa fa-check" aria-hidden="true"></i> <?=_('Apply')?>
+    <button type="submit" name="#apply" value="apply" id="fvApplyBtn" class="fv-action-btn fv-action-btn--apply" title="<?=fv_e('Save settings')?>">
+      <i class="fa fa-check" aria-hidden="true"></i> <?=fv_e('Apply')?>
     </button>
-    <button type="button" id="fvResetBtn" class="fv-action-btn fv-action-btn--reset" title="<?=_('Reset to defaults')?>">
-      <i class="fa fa-undo" aria-hidden="true"></i> <?=_('Reset to Defaults')?>
+    <button type="button" id="fvResetBtn" class="fv-action-btn fv-action-btn--reset" title="<?=fv_e('Reset to defaults')?>">
+      <i class="fa fa-undo" aria-hidden="true"></i> <?=fv_e('Reset to Defaults')?>
     </button>
-    <button type="button" class="fv-action-btn fv-action-btn--done" onclick="done()" title="<?=_('Return to the previous page')?>">
-      <i class="fa fa-arrow-left" aria-hidden="true"></i> <?=_('Done')?>
+    <button type="button" class="fv-action-btn fv-action-btn--done" onclick="done()" title="<?=fv_e('Return to the previous page')?>">
+      <i class="fa fa-arrow-left" aria-hidden="true"></i> <?=fv_e('Done')?>
     </button>
   </div>
 
@@ -445,13 +455,17 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
   <div class="fv-footer-links">
     <a href="https://github.com/Lazaros-Chalkidis/unraid-filesviewer/issues"
        class="fv-footer-link"
-       target="_blank" rel="noopener"><?=_('Support')?></a>
+       target="_blank" rel="noopener"><?=fv_e('Support')?></a>
     <span class="fv-footer-sep" aria-hidden="true"></span>
     <a href="https://github.com/Lazaros-Chalkidis/unraid-filesviewer/blob/main/GUIDE.md"
        class="fv-footer-link"
-       target="_blank" rel="noopener"><?=_('Guide')?></a>
+       target="_blank" rel="noopener"><?=fv_e('Guide')?></a>
     <span class="fv-footer-sep" aria-hidden="true"></span>
-    <a href="#" id="fvCreditsLink" class="fv-footer-link"><?=_('Credits')?></a>
+    <a href="https://forums.unraid.net/topic/201162-plugin-files-viewer/"
+       class="fv-footer-link"
+       target="_blank" rel="noopener"><?=fv_e('Forum Thread')?></a>
+    <span class="fv-footer-sep" aria-hidden="true"></span>
+    <a href="#" id="fvCreditsLink" class="fv-footer-link"><?=fv_e('Credits')?></a>
   </div>
   <span class="fv-version-badge">v<?= htmlspecialchars((string)$plugin_version) ?></span>
 </div>
@@ -466,7 +480,7 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
           <img src="/plugins/filesviewer/img/avatar.png" alt="Lazaros Chalkidis" class="fv-credits-avatar">
         </div>
         <div class="fv-credits-name">Lazaros Chalkidis</div>
-        <div class="fv-credits-role"><?=_('Author')?></div>
+        <div class="fv-credits-role"><?=fv_e('Author')?></div>
         <div class="fv-credits-contrib">
           <div class="fv-credits-contrib-av">
             <img src="/plugins/filesviewer/img/sebastian-oehm.png" alt="Sebastian Oehm" class="fv-credits-avatar">
@@ -474,23 +488,26 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
           <div class="fv-credits-name">
             <a href="https://github.com/SebastianOehm" target="_blank" rel="noopener">Sebastian Oehm</a>
           </div>
-          <div class="fv-credits-role"><?=_('Contributor')?></div>
-          <div class="fv-credits-contrib-what"><?=_('Toolbar overflow fix')?></div>
+          <div class="fv-credits-role"><?=fv_e('Contributor')?></div>
+          <div class="fv-credits-contrib-what"><?=fv_e('Toolbar overflow fix')?></div>
         </div>
       </div>
 
       <div class="fv-credits-right">
         <div class="fv-credits-title-row">
           <span class="fv-credits-title">Files Viewer</span>
-          <span class="fv-credits-suite"><?=_('part of VIEWERS Suite')?></span>
+          <span class="fv-credits-suite"><?=fv_e('part of VIEWERS Suite')?></span>
         </div>
-        <div class="fv-credits-desc"><?=_('A file browser and manager for your Unraid shares and disks, with inline previews and a per-share recycle bin.')?></div>
+        <div class="fv-credits-desc"><?=fv_e('A file browser and manager for your Unraid shares and disks, with inline previews and a per-share recycle bin.')?></div>
         <div class="fv-credits-links">
           <a href="https://github.com/Lazaros-Chalkidis" target="_blank" rel="noopener" class="fv-credits-link">
-            <i class="fa fa-github"></i><span><?=_('GitHub Profile')?></span><i class="fa fa-external-link fv-credits-link-ext"></i>
+            <i class="fa fa-github"></i><span><?=fv_e('GitHub Profile')?></span><i class="fa fa-external-link fv-credits-link-ext"></i>
           </a>
           <a href="https://github.com/Lazaros-Chalkidis/unraid-filesviewer/issues" target="_blank" rel="noopener" class="fv-credits-link">
-            <i class="fa fa-exclamation-circle"></i><span><?=_('Support')?></span><i class="fa fa-external-link fv-credits-link-ext"></i>
+            <i class="fa fa-exclamation-circle"></i><span><?=fv_e('Support')?></span><i class="fa fa-external-link fv-credits-link-ext"></i>
+          </a>
+          <a href="https://forums.unraid.net/topic/201162-plugin-files-viewer/" target="_blank" rel="noopener" class="fv-credits-link">
+            <i class="fa fa-comments"></i><span><?=fv_e('Forum Thread')?></span><i class="fa fa-external-link fv-credits-link-ext"></i>
           </a>
         </div>
       </div>
@@ -498,7 +515,7 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
     <div class="fv-credits-footer">
       <div class="fv-credits-footer-text">
         <span class="fv-credits-version">v<?= htmlspecialchars((string)$plugin_version) ?></span>
-        <span class="fv-credits-copy">Copyright &copy; 2026 Files Viewer - Lazaros Chalkidis</span>
+        <span class="fv-credits-copy">Copyright &copy; 2026-27 Files Viewer - Lazaros Chalkidis</span>
       </div>
       <button type="button" id="fvCreditsOkBtn" class="fv-credits-ok-btn">OK</button>
     </div>
@@ -514,11 +531,11 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
           <polyline points="5 12 10 17 19 8"></polyline>
         </svg>
       </div>
-      <div id="fvNoticeTitle" style="font-size:1.2em;font-weight:700;color:#fff;margin-bottom:0.6rem;"><?=_('Notice')?></div>
-      <div id="fvNoticeBody" style="font-size:0.95em;line-height:1.55;opacity:0.75;"></div>
+      <div id="fvNoticeTitle" style="font-size:1.2em;font-weight:700;margin-bottom:0.6rem;"><?=fv_e('Notice')?></div>
+      <div id="fvNoticeBody" style="font-size:0.95em;line-height:1.55;color:var(--fv-c-text-mid);"></div>
     </div>
     <div class="fv-credits-footer" style="justify-content:center;">
-      <button type="button" id="fvNoticeOkBtn" style="background:#f47d42;border:1px solid #f47d42;color:#fff;padding:0.5rem 2.5rem;font-size:0.9em;font-weight:600;border-radius:4px;cursor:pointer;">OK</button>
+      <button type="button" id="fvNoticeOkBtn" style="background:#c2501a;border:1px solid #c2501a;color:#fff;padding:0.5rem 2.5rem;font-size:0.9em;font-weight:600;border-radius:4px;cursor:pointer;">OK</button>
     </div>
   </div>
 </div>
@@ -556,7 +573,7 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
         form.addEventListener('submit', function () {
             setTimeout(function () {
                 applyBtn.disabled  = true;
-                applyBtn.innerHTML = '<i class="fa fa-spinner fa-spin" aria-hidden="true"></i> ' + _('Saving') + '\u2026';
+                applyBtn.innerHTML = '<i class="fa fa-spinner fa-spin" aria-hidden="true"></i> ' + FVI18n.e('Saving') + '\u2026';
             }, 0);
         });
     }
@@ -571,6 +588,7 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
         FV_TEXT_CAP_KB:   '2048',
         FV_MD_RENDER:     '1',
         FV_BTN_COLORS:    '1',
+        FV_BTN_LABELS:    '0',
         FV_SPACE:         '0',
         FV_IMG_MAX_MB:    '50',
         FV_ARCHIVE_MAX:   '1000',
@@ -605,9 +623,9 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
             }
         });
 
-        fvShowNotice(_('Settings reset'),
-            _('The settings have been restored to their default values. Click %s to save.')
-                .replace('%s', '<span style="color:#f47d42;font-weight:600;">' + _('Apply') + '</span>'));
+        fvShowNotice(FVI18n.t('Settings reset'),
+            FVI18n.h('The settings have been restored to their default values. Click {apply} to save.',
+                { apply: '<span class="fv-notice-key">' + FVI18n.e('Apply') + '</span>' }));
     }
 
     var resetBtn = document.getElementById('fvResetBtn');
@@ -622,7 +640,7 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
             alert(title + (plain ? '\n\n' + plain : ''));
             return;
         }
-        nTitle.textContent = title || _('Notice');
+        nTitle.textContent = title || FVI18n.t('Notice');
         nBody.innerHTML    = bodyHtml || '';
         nModal.style.display = 'flex';
     }

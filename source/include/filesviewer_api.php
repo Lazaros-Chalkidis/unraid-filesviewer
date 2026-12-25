@@ -1,7 +1,7 @@
 <?php
 /* ============================================================================
    FILES VIEWER
-   Copyright (C) 2026 Lazaros Chalkidis
+   Copyright (C) 2026-27 Lazaros Chalkidis
    License: GPLv3
    ========================================================================= */
 
@@ -14,6 +14,8 @@ final class FilesViewerEndpoint
     private const VAR_INI     = '/var/local/emhttp/var.ini';
 
     private const LIST_MAX = 5000;
+    private const DIRS_MAX = 20000;
+    private const SORTS    = ['name', 'type', 'size', 'modified', 'owner', 'group', 'mode'];
 
     private static array $iniCache = [];
 
@@ -102,6 +104,7 @@ final class FilesViewerEndpoint
             'text_cap_kb'   => max(64, min(20480, (int)($cfg['FV_TEXT_CAP_KB'] ?? 2048))),
             'md_render'     => (($cfg['FV_MD_RENDER'] ?? '1') === '1'),
             'btn_colors'    => (($cfg['FV_BTN_COLORS'] ?? '1') === '1'),
+            'btn_labels'    => (($cfg['FV_BTN_LABELS'] ?? '0') === '1'),
             'edit_default'  => (($cfg['FV_EDIT_DEFAULT'] ?? '0') === '1'),
             'notify'        => (($cfg['FV_NOTIFY'] ?? '1') === '1'),
             'space'         => (($cfg['FV_SPACE'] ?? '0') === '1'),
@@ -113,6 +116,15 @@ final class FilesViewerEndpoint
             'recycle_days'  => in_array((string)($cfg['FV_RECYCLE_DAYS'] ?? '30'), ['30', '60', 'never'], true) ? (string)($cfg['FV_RECYCLE_DAYS'] ?? '30') : '30',
             'perms_format'  => in_array(strtolower((string)($cfg['FV_PERMS_FORMAT'] ?? 'octal')), ['octal', 'symbolic'], true) ? strtolower((string)($cfg['FV_PERMS_FORMAT'] ?? 'octal')) : 'octal',
         ];
+    }
+
+    public static function theme(string $palette): string
+    {
+        if ($palette === 'dark')  return 'black';
+        if ($palette === 'light') return 'white';
+        $name = @parse_plugin_cfg('dynamix', true)['display']['theme'] ?? '';
+        $name = is_string($name) ? strtok($name, '-') : '';
+        return in_array($name, ['black', 'white', 'azure', 'gray'], true) ? $name : 'black';
     }
 
     public static function allowedRoots(): array
@@ -141,6 +153,30 @@ final class FilesViewerEndpoint
         if ($mustBe === 'file' && !is_file($real)) return null;
 
         return $real;
+    }
+
+    public static function safeEntry(string $req): ?string
+    {
+        if (strpos($req, "\0") !== false || !preg_match('#^(/.*)/([^/]+)/*$#sD', $req, $m) || $m[2] === '.' || $m[2] === '..') return null;
+
+        $dir = self::safePath($m[1], 'dir');
+        if ($dir === null) return null;
+
+        $path = $dir . '/' . $m[2];
+        if (!is_link($path) || self::isShareLink($path)) return self::safePath($path);
+        return self::inBin($path) ? null : $path;
+    }
+
+    private static function isShareLink(string $path): bool
+    {
+        return preg_match('#^/mnt/user0?/([^/]+)$#D', $path, $m) === 1
+            && preg_match('#^/mnt/[^/]+/' . preg_quote($m[1], '#') . '/?$#D', (string)@readlink($path)) === 1;
+    }
+
+    private static function allLinks(array $paths): bool
+    {
+        foreach ($paths as $p) if (!is_link($p)) return false;
+        return true;
     }
 
     public static function inBin(string $real): bool
@@ -237,21 +273,23 @@ final class FilesViewerEndpoint
         $real = self::safePath($req, 'dir');
         if ($real === null) return ['ok' => false, 'error' => 'path not allowed'];
 
-        $names = @scandir($real);
+        $names = @scandir($real, SCANDIR_SORT_NONE);
         if ($names === false) return ['ok' => false, 'error' => 'cannot read directory'];
+        $names = array_filter($names, static function ($n) use ($cfg) {
+            return $n !== '.' && $n !== '..' && $n !== self::BIN_DIR && ($cfg['show_hidden'] || $n[0] !== '.');
+        });
 
-        $root       = self::rootOf($real) ?? $real;
-        $showHidden = $cfg['show_hidden'];
-        $entries    = [];
-        $seen       = 0;
+        $root    = self::rootOf($real) ?? $real;
+        $entries = [];
+        $total   = count($names);
+        $matches = $total;
+        $dirs    = !empty($_GET['dirs']);
+        $max     = $dirs ? self::DIRS_MAX : self::LIST_MAX;
+        if ($dirs || $total > $max) [$names, $matches] = self::listPick($real, $names, $cfg, $max);
 
         foreach ($names as $name) {
-            if ($name === '.' || $name === '..') continue;
-            if ($name === self::BIN_DIR) continue;
-            if (!$showHidden && $name[0] === '.') continue;
-            if (++$seen > self::LIST_MAX) break;
-
             $full  = $real . DIRECTORY_SEPARATOR . $name;
+            if ($dirs) { $entries[] = ['name' => $name, 'path' => $full, 'is_dir' => true]; continue; }
             $st    = @stat($full);
             $isDir = ($st !== false) && (($st['mode'] & 0170000) === 0040000);
             $isLnk = @is_link($full);
@@ -273,8 +311,6 @@ final class FilesViewerEndpoint
             ];
         }
 
-        self::sortEntries($entries, $cfg['sort'], $cfg['sort_dir'], $cfg['folders_first']);
-
         return [
             'ok'         => true,
             'path'       => $real,
@@ -283,9 +319,69 @@ final class FilesViewerEndpoint
             'breadcrumb' => self::breadcrumb($real, $root),
             'roots'      => $roots,
             'count'      => count($entries),
-            'truncated'  => ($seen > self::LIST_MAX),
+            'total'      => $total,
+            'matches'    => $matches,
+            'partial'    => $total > $max,
+            'truncated'  => $matches > $max,
             'entries'    => $entries,
         ];
+    }
+
+    private static function listPick(string $dir, array $names, array $cfg, int $max): array
+    {
+        $q    = self::lower(trim((string)($_GET['q'] ?? '')));
+        $has  = (string)($_GET['has'] ?? '');
+        $sort = (string)($_GET['sort'] ?? '');
+        if (!in_array($sort, self::SORTS, true)) $sort = $cfg['sort'];
+        $order = ((string)($_GET['dir'] ?? $cfg['sort_dir'])) === 'desc' ? SORT_DESC : SORT_ASC;
+        $dirs  = self::dirNames($dir);
+
+        $rank = []; $key = []; $low = []; $pick = [];
+        foreach ($names as $n) {
+            $l = self::lower($n);
+            if (($q !== '' && strpos($l, $q) === false) || (!empty($_GET['dirs']) && !isset($dirs[$n]))) continue;
+            $rank[] = ($cfg['folders_first'] && !isset($dirs[$n])) ? 1 : 0;
+            $key[]  = $sort === 'name' ? $l : self::sortKey($dir . '/' . $n, isset($dirs[$n]), $sort, $cfg['perms_format']);
+            $low[]  = $l;
+            $pick[] = $n;
+        }
+        array_multisort($rank, SORT_ASC, SORT_NUMERIC,
+                        $key, $order, in_array($sort, ['size', 'modified'], true) ? SORT_NUMERIC : SORT_STRING,
+                        $low, $order, SORT_STRING, $pick);
+
+        $first = array_slice($pick, 0, $max);
+        if ($has !== '' && !in_array($has, $first, true) && in_array($has, $names, true)) $first[] = $has;
+        return [$first, count($pick)];
+    }
+
+    private static function dirNames(string $dir): array
+    {
+        $p = @proc_open(['find', $dir, '-mindepth', '1', '-maxdepth', '1', '(', '-type', 'd', '-o', '-type', 'l', '-xtype', 'd', ')', '-printf', '%f\0'],
+                        [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $io);
+        if (!is_resource($p)) return [];
+        $out = (string)stream_get_contents($io[1]);
+        fclose($io[1]);
+        proc_close($p);
+        return array_fill_keys(explode("\0", $out), true);
+    }
+
+    private static function sortKey(string $path, bool $isDir, string $sort, string $perms)
+    {
+        if ($sort === 'type') return $isDir ? 'dir' : self::category(self::effectiveExt(basename($path)));
+        $st = @stat($path);
+        if ($st === false) return 0;
+        switch ($sort) {
+            case 'size':     return $isDir ? 0 : (int)$st['size'];
+            case 'modified': return (int)$st['mtime'];
+            case 'owner':    return self::lower(self::uidName((int)$st['uid']));
+            case 'group':    return self::lower(self::gidName((int)$st['gid']));
+            default:         return self::lower($perms === 'symbolic' ? self::permStringFull((int)$st['mode']) : self::octalPerms((int)$st['mode']));
+        }
+    }
+
+    private static function lower(string $s): string
+    {
+        return function_exists('mb_strtolower') ? mb_strtolower($s, 'UTF-8') : strtolower($s);
     }
 
     private static function rootPickerPayload(array $roots): array
@@ -336,22 +432,6 @@ final class FilesViewerEndpoint
             $crumbs[] = ['name' => $seg, 'path' => $acc];
         }
         return $crumbs;
-    }
-
-    private static function sortEntries(array &$entries, string $sort, string $dir, bool $foldersFirst): void
-    {
-        $mul = ($dir === 'desc') ? -1 : 1;
-        usort($entries, static function ($a, $b) use ($sort, $mul, $foldersFirst) {
-            if ($foldersFirst && $a['is_dir'] !== $b['is_dir']) return $a['is_dir'] ? -1 : 1;
-
-            switch ($sort) {
-                case 'size':     $c = $a['size']  <=> $b['size'];  break;
-                case 'modified': $c = $a['mtime'] <=> $b['mtime']; break;
-                default:         $c = strcasecmp($a['name'], $b['name']); break;
-            }
-            if ($c === 0) $c = strcasecmp($a['name'], $b['name']);
-            return $c * $mul;
-        });
     }
 
     public static function meta(string $req): array
@@ -423,13 +503,13 @@ final class FilesViewerEndpoint
 
     private static function uidName(int $uid): string
     {
-        if (function_exists('posix_getpwuid')) { $p = @posix_getpwuid($uid); if ($p && isset($p['name'])) return $p['name']; }
-        return (string)$uid;
+        static $names = [];
+        return $names[$uid] ??= (string)((function_exists('posix_getpwuid') ? @posix_getpwuid($uid) : [])['name'] ?? $uid);
     }
     private static function gidName(int $gid): string
     {
-        if (function_exists('posix_getgrgid')) { $g = @posix_getgrgid($gid); if ($g && isset($g['name'])) return $g['name']; }
-        return (string)$gid;
+        static $names = [];
+        return $names[$gid] ??= (string)((function_exists('posix_getgrgid') ? @posix_getgrgid($gid) : [])['name'] ?? $gid);
     }
 
     public static function preview(string $req): array
@@ -519,10 +599,9 @@ final class FilesViewerEndpoint
         } else {
             $flag = ['tar' => '', 'tgz' => 'z', 'tbz2' => 'j', 'txz' => 'J'][$fmt] ?? null;
             if ($flag === null) return ['ok' => true, 'kind' => 'arch_unsupported', 'category' => 'arch', 'size' => (int)@filesize($real)];
-            $lines = [];
-            @exec(self::tarListCmd($flag . 'v', $arg) . ' 2>/dev/null | head -n ' . ($max + 40), $lines);
+            $lines = explode("\n", (string)@shell_exec(self::tarListCmd($flag . 'v', $arg) . ' 2>/dev/null | head -n ' . ($max + 40)));
             foreach ($lines as $ln) {
-                if (preg_match('#^([dl\-][rwxsStT\-]{9})\S*\s+\S+\s+(\d+)\s+(?:\d{4}-\d\d-\d\d|\d\d-\d\d-\d{4})\s+\d\d:\d\d\s+(.+)$#', $ln, $m)) {
+                if (preg_match('#^([dl\-][rwxsStT\-]{9})\S*\s+\S+\s+(\d+)\s+(?:\d{4}-\d\d-\d\d|\d\d-\d\d-\d{4})\s+\d\d:\d\d (.+)$#', $ln, $m)) {
                     $nm    = $m[3];
                     $isDir = ($m[1][0] === 'd') || (substr($nm, -1) === '/');
                     $arrow = strpos($nm, ' -> ');
@@ -561,7 +640,6 @@ final class FilesViewerEndpoint
         if ($slash !== false) $tops[$top] = true;
     }
 
-    // PHP ignores SIGPIPE and children inherit that, so tar would decompress the whole archive after head or awk stopped reading
     private static function tarListCmd(string $flags, string $arg): string
     {
         static $env = null;
@@ -572,21 +650,20 @@ final class FilesViewerEndpoint
         return 'timeout 20 ' . $env . 'tar -t' . $flags . 'f ' . $arg;
     }
 
-    // the full listing stops after the cap, so tar is asked again for names only and read until a second top-level entry shows up
     private static function tarTops(string $cmd): array
     {
         $awk = 'awk \'{ p = $0; sub(/^\/+/, "", p); while (p ~ /^\.\//) sub(/^\.\//, "", p); if (p == "" || p == ".") next;'
              . ' i = index(p, "/"); t = (i ? substr(p, 1, i - 1) : p);'
-             . ' if (!(t in s)) { s[t] = 1; n++; print "T " t; if (n > 1) exit }'
-             . ' if (i && !(t in d)) { d[t] = 1; print "D " t } }\'';
+             . ' if (!(t in s)) { s[t] = 1; n++; print "T " t "/"; if (n > 1) exit }'
+             . ' if (i && !(t in d)) { d[t] = 1; print "D " t "/" } }\'';
         $lines = [];
         @exec('bash -o pipefail -c ' . escapeshellarg($cmd . ' 2>/dev/null | ' . $awk), $lines, $rc);
         $tops = [];
         foreach ($lines as $ln) {
-            if (strpos($ln, 'T ') === 0) $tops[substr($ln, 2)] = $tops[substr($ln, 2)] ?? false;
-            elseif (strpos($ln, 'D ') === 0) $tops[substr($ln, 2)] = true;
+            $top = substr($ln, 2, -1);
+            if ($ln[0] === 'D') $tops[$top] = true;
+            else $tops[$top] = $tops[$top] ?? false;
         }
-        // tar dies of SIGPIPE when awk stops at the second top, that answer is still certain; a timeout with one top is not
         if ($rc !== 0 && count($tops) < 2) return [];
         return $tops;
     }
@@ -635,7 +712,7 @@ final class FilesViewerEndpoint
 
         $sources = []; $parent = null;
         foreach ($list as $p) {
-            $real = self::safePath((string)$p, '');
+            $real = self::safeEntry((string)$p);
             if ($real === null) return ['ok' => false, 'error' => 'a source path is not allowed'];
             if (self::isRootPath($real)) return ['ok' => false, 'error' => 'cannot compress a root'];
             $dir = dirname($real);
@@ -643,6 +720,7 @@ final class FilesViewerEndpoint
             elseif ($dir !== $parent) return ['ok' => false, 'error' => 'items must sit in the same folder'];
             $sources[] = $real;
         }
+        if (self::allLinks($sources)) return ['ok' => false, 'error' => 'links are left out, there is nothing else to pack'];
         if (!is_writable($parent)) return ['ok' => false, 'error' => 'the folder is not writable'];
 
         $ext  = $fmt === 'zip' ? '.zip' : '.tar.gz';
@@ -651,11 +729,13 @@ final class FilesViewerEndpoint
         $dest = $parent . '/' . $name . $ext;
         for ($i = 1; (file_exists($dest) || is_link($dest)) && $i < 10000; $i++) $dest = $parent . '/' . $name . ' (' . $i . ')' . $ext;
 
+        self::tidy($parent);
+
         $id = self::jobNewId();
         if (!self::jobSpawn($id, ['op' => 'compress', 'sources' => $sources, 'dest' => $dest, 'format' => $fmt])) {
             return ['ok' => false, 'error' => 'could not start the job'];
         }
-        self::audit('compress', ['dest' => $dest, 'count' => count($sources), 'job' => $id]);
+        self::audit('compress', ['dest' => $dest, 'job' => $id], $sources);
         return ['ok' => true, 'job' => $id, 'name' => basename($dest)];
     }
 
@@ -667,7 +747,7 @@ final class FilesViewerEndpoint
 
         $items = []; $names = [];
         foreach ($list as $p) {
-            $real = self::safePath((string)$p, '');
+            $real = self::safeEntry((string)$p);
             if ($real === null) return ['ok' => false, 'error' => 'a path is not allowed'];
             if (self::isRootPath($real)) return ['ok' => false, 'error' => 'cannot pack a root'];
             $name = basename($real);
@@ -675,6 +755,7 @@ final class FilesViewerEndpoint
             $names[$name] = true;
             $items[] = ['path' => $real, 'name' => $name];
         }
+        if (self::allLinks(array_column($items, 'path'))) return ['ok' => false, 'error' => 'links are left out, there is nothing else to download'];
         return ['ok' => true, 'items' => $items];
     }
 
@@ -700,7 +781,7 @@ final class FilesViewerEndpoint
             if (is_file($path)) { $files++; $bytes += (int)@filesize($path); return; }
             if (!is_dir($path)) return;
             foreach ((array)@scandir($path) as $e) {
-                if ($e === '.' || $e === '..') continue;
+                if ($e === '.' || $e === '..' || $e === self::BIN_DIR) continue;
                 $walk($path . '/' . $e);
                 if ($capped) return;
             }
@@ -727,17 +808,14 @@ final class FilesViewerEndpoint
         $parent = dirname($real);
         if (!is_writable($parent)) return ['ok' => false, 'error' => 'the folder is not writable'];
 
-        foreach ((array)@glob($parent . '/.fvextract-*', GLOB_ONLYDIR) as $old) {
-            $mt = @filemtime($old);
-            if ($mt !== false && $mt < time() - 86400 && self::removeTree($old)) self::audit('extract_cleanup', ['path' => $old]);
-        }
+        self::tidy($parent);
 
         $id   = self::jobNewId();
         $dest = $parent . '/.fvextract-' . $id;
         if (!self::jobSpawn($id, ['op' => 'extract', 'archive' => $real, 'dest' => $dest, 'name' => $name, 'single' => $single, 'format' => $fmt])) {
             return ['ok' => false, 'error' => 'could not start the job'];
         }
-        self::audit('extract', ['archive' => $real, 'dest' => $parent . '/' . ($single !== '' ? $single : $name), 'job' => $id]);
+        self::audit('extract', ['dest' => $parent . '/' . ($single !== '' ? $single : $name), 'job' => $id], [$real]);
         return ['ok' => true, 'job' => $id];
     }
 
@@ -762,13 +840,17 @@ final class FilesViewerEndpoint
     public static function safeName(string $name): ?string
     {
         $name = trim($name);
-        if ($name === '' || $name === '.' || $name === '..') return null;
-        if (strlen($name) > 255) return null;
-        if (strpbrk($name, "/\\") !== false) return null;
-        for ($i = 0, $n = strlen($name); $i < $n; $i++) {
-            if (ord($name[$i]) < 0x20) return null;
-        }
-        return $name;
+        return self::plainName($name) ? $name : null;
+    }
+
+    private static function plainName(string $name): bool
+    {
+        return $name !== '' && $name !== '.' && $name !== '..' && strlen($name) <= 255 && !preg_match('#[/\\\\\x00-\x1f]#', $name);
+    }
+
+    private static function goesUp(string $path): bool
+    {
+        return in_array('..', explode('/', $path), true);
     }
 
     public static function safeNewPath(string $parentReq, string $name): ?array
@@ -778,6 +860,11 @@ final class FilesViewerEndpoint
         $leaf = self::safeName($name);
         if ($leaf === null) return null;
         return ['dir' => $dir, 'name' => $leaf, 'path' => $dir . DIRECTORY_SEPARATOR . $leaf];
+    }
+
+    public static function isShareRoot(string $path): bool
+    {
+        return preg_match('#^/mnt/[^/]+/[^/]+$#D', $path) === 1;
     }
 
     public static function isRootPath(string $real): bool
@@ -790,7 +877,7 @@ final class FilesViewerEndpoint
 
     public static function isMountPoint(string $real): bool
     {
-        $here = @stat($real);
+        $here = @lstat($real);
         $up   = @stat(dirname($real));
         return $here !== false && $up !== false && $here['dev'] !== $up['dev'];
     }
@@ -800,12 +887,17 @@ final class FilesViewerEndpoint
         return self::isRootPath($real) || self::isMountPoint($real);
     }
 
-    private static function audit(string $action, array $fields): void
+    public static function audit(string $action, array $fields, array $paths = [null]): void
     {
+        clearstatcache(true, self::AUDIT_LOG);
         if ((int)@filesize(self::AUDIT_LOG) > 2097152) @rename(self::AUDIT_LOG, self::AUDIT_LOG . '.1');
-        $parts = [date('Y-m-d H:i:s'), $action];
-        foreach ($fields as $k => $v) $parts[] = $k . '=' . str_replace(["\n","\r"], ' ', (string)$v);
-        @file_put_contents(self::AUDIT_LOG, implode('  ', $parts) . "\n", FILE_APPEND | LOCK_EX);
+        $out = '';
+        foreach ($paths as $p) {
+            $out .= date('Y-m-d H:i:s') . '  ' . $action;
+            foreach (($p === null ? [] : ['path' => $p]) + $fields as $k => $v) $out .= '  ' . $k . '=' . str_replace(["\n","\r"], ' ', (string)$v);
+            $out .= "\n";
+        }
+        @file_put_contents(self::AUDIT_LOG, $out, FILE_APPEND | LOCK_EX);
     }
 
     public static function shutdownGuard(): void
@@ -821,7 +913,7 @@ final class FilesViewerEndpoint
         $msg = ($e && in_array($e['type'], $fatal, true))
             ? ($e['message'] . ' @ ' . basename((string)($e['file'] ?? '')) . ':' . ($e['line'] ?? 0))
             : 'request ended with no response';
-        echo json_encode(['ok' => false, 'error' => 'server stopped: ' . $msg],
+        echo json_encode(['ok' => false, 'error' => 'server stopped: {detail}', 'args' => ['detail' => $msg]],
             JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
@@ -838,6 +930,8 @@ final class FilesViewerEndpoint
         }
         echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     }
+
+    public const LOGGED_JOBS = ['copy', 'move', 'extract', 'compress', 'delete', 'recycle_purge', 'chmod', 'chown', 'newperms'];
 
     public static function jobsBaseDir(): string { return '/tmp/filesviewer/jobs'; }
 
@@ -887,13 +981,38 @@ final class FilesViewerEndpoint
         if ($dir === null) return false;
         if (!self::jobPatch($id, ['state' => 'queued', 'total' => 0, 'done' => 0, 'current' => '', 'message' => '', 'started' => time()])) return false;
         if (@file_put_contents($dir . '/spec.json', json_encode($spec, JSON_UNESCAPED_SLASHES)) === false) return false;
-        @exec('php ' . escapeshellarg(__DIR__ . '/filesviewer_worker.php') . ' ' . escapeshellarg($id) . ' > /dev/null 2>&1 &');
+        $pid = (string)@exec('php ' . escapeshellarg(__DIR__ . '/filesviewer_worker.php') . ' ' . escapeshellarg($id) . ' > /dev/null 2>&1 & echo $!');
+        if (!ctype_digit($pid)) return false;
+        @file_put_contents($dir . '/pid', $pid);
         return true;
+    }
+
+    private static function jobCheck(string $id): ?array
+    {
+        $open = ['queued', 'running'];
+        $st   = self::jobRead($id);
+        if ($st === null || !in_array($st['state'] ?? '', $open, true)) return $st;
+
+        $dir = (string)self::jobDir($id);
+        $pid = (int)@file_get_contents($dir . '/pid');
+        if ($pid === 0 || strpos((string)@file_get_contents('/proc/' . $pid . '/cmdline'), $id) !== false) return $st;
+
+        $st = self::jobRead($id);
+        if ($st === null || !in_array($st['state'] ?? '', $open, true)) return $st;
+
+        $why = $st['state'] === 'queued' ? 'the job could not start' : 'the job stopped unexpectedly';
+        self::jobPatch($id, ['state' => 'error', 'message' => $why, 'current' => '']);
+        $spec = json_decode((string)@file_get_contents($dir . '/spec.json'), true);
+        $op   = (string)($spec['op'] ?? '');
+        $dest = (string)($spec['dest'] ?? '');
+        if (in_array($op, self::LOGGED_JOBS, true)) self::audit($op, ['job' => $id, 'state' => 'error', 'message' => $why]);
+        if ($dest !== '') self::tidy(in_array($op, ['copy', 'move'], true) ? $dest : dirname($dest));
+        return self::jobRead($id);
     }
 
     private function jobStatusAction(string $id): void
     {
-        $st = self::jobRead($id);
+        $st = self::jobCheck($id);
         if ($st === null) { self::respond(['ok' => false, 'error' => 'no such job'], 404); return; }
         self::respond(['ok' => true, 'job' => $id, 'status' => $st]);
     }
@@ -1026,7 +1145,7 @@ final class FilesViewerEndpoint
         $path = (string)($_POST['path'] ?? '');
         $name = (string)($_POST['name'] ?? '');
 
-        $real = self::safePath($path, '');
+        $real = self::safeEntry($path);
         if ($real === null) return ['ok' => false, 'error' => 'path not allowed'];
         if (self::isProtectedPath($real)) return ['ok' => false, 'error' => 'cannot rename a root or a mounted share'];
 
@@ -1035,7 +1154,7 @@ final class FilesViewerEndpoint
 
         $dest = dirname($real) . DIRECTORY_SEPARATOR . $leaf;
         if ($dest === $real) return ['ok' => true, 'path' => $real, 'name' => basename($real)];
-        if (file_exists($dest)) return ['ok' => false, 'error' => 'an item with that name already exists'];
+        if (file_exists($dest) || is_link($dest)) return ['ok' => false, 'error' => 'an item with that name already exists'];
 
         if (!@rename($real, $dest)) return ['ok' => false, 'error' => 'rename failed'];
         self::audit('rename', ['from' => $real, 'to' => $dest]);
@@ -1044,7 +1163,8 @@ final class FilesViewerEndpoint
 
     private static function opDelete(): array
     {
-        $mode = (self::config()['recycle'] && (string)($_POST['permanent'] ?? '') !== '1') ? 'trash' : 'permanent';
+        $mode = (string)($_POST['mode'] ?? '');
+        if ($mode !== 'trash' && $mode !== 'permanent') return ['ok' => false, 'error' => 'this page is older than the plugin, reload it'];
 
         $list = [];
         $raw  = (string)($_POST['paths'] ?? '');
@@ -1060,23 +1180,20 @@ final class FilesViewerEndpoint
 
         $reals = [];
         foreach ($list as $p) {
-            $real = self::safePath($p, '');
+            $real = self::safeEntry($p);
             if ($real === null) return ['ok' => false, 'error' => 'path not allowed'];
             if (self::isProtectedPath($real)) return ['ok' => false, 'error' => 'cannot delete a root or a mounted share'];
             $reals[] = $real;
         }
 
-        if ($mode === 'trash' && self::binShareRoot($reals[0]) === null) $mode = 'permanent';
         if ($mode === 'trash') return self::opTrash($reals);
 
-        @set_time_limit(0);
-        $failed = [];
-        foreach ($reals as $real) {
-            if (!self::removeTree($real)) { $failed[] = basename($real); continue; }
-            self::audit('delete', ['mode' => 'permanent', 'path' => $real]);
+        $id = self::jobNewId();
+        if (!self::jobSpawn($id, ['op' => 'delete', 'sources' => $reals])) {
+            return ['ok' => false, 'error' => 'could not start the job, nothing was deleted'];
         }
-        return ['ok' => count($failed) < count($reals), 'deleted' => count($reals) - count($failed), 'failed' => $failed]
-             + ($failed && count($failed) === count($reals) ? ['error' => 'delete failed or incomplete'] : []);
+        self::audit('delete', ['mode' => 'permanent', 'job' => $id], $reals);
+        return ['ok' => true, 'job' => $id];
     }
 
     public static function removeTree(string $path): bool
@@ -1182,8 +1299,7 @@ final class FilesViewerEndpoint
         $wal = is_file($real . '-wal') && (int)@filesize($real . '-wal') > 0;
         $c = self::sqliteOpen($real, $err, $imm);
         if ($c === null) {
-            return ['ok' => false, 'error' => 'cannot open: ' . $err .
-                ($wal ? ' (a write ahead log is present; the database may be mid write or left over from a crash)' : '')];
+            return ['ok' => false, 'error' => $wal ? 'the file could not be opened as a database. A write ahead log is present, so it may be mid write or left over from a crash' : $err];
         }
 
         try {
@@ -1209,7 +1325,7 @@ final class FilesViewerEndpoint
             }
         } catch (Throwable $e) {
             error_log('[filesviewer] sqlite read: ' . $e->getMessage());
-            return ['ok' => false, 'error' => 'read failed' . ($wal ? ': the database is in wal mode and may be busy' : '')];
+            return ['ok' => false, 'error' => $wal ? 'read failed: the database is in wal mode and may be busy' : 'read failed'];
         }
 
         return ['ok' => true, 'kind' => 'sqlite', 'engine' => $eng, 'immutable' => (bool)$imm,
@@ -1232,8 +1348,7 @@ final class FilesViewerEndpoint
         $wal = is_file($real . '-wal') && (int)@filesize($real . '-wal') > 0;
         $c = self::sqliteOpen($real, $err);
         if ($c === null) {
-            return ['ok' => false, 'error' => 'cannot open: ' . $err .
-                ($wal ? ' (a write ahead log is present; the database may be mid write or left over from a crash)' : '')];
+            return ['ok' => false, 'error' => $wal ? 'the file could not be opened as a database. A write ahead log is present, so it may be mid write or left over from a crash' : $err];
         }
 
         try {
@@ -1243,7 +1358,7 @@ final class FilesViewerEndpoint
             [$cols, $rows] = self::sqAll($c, 'select * from ' . $q . ' limit ' . ($lim + 1) . ' offset ' . $off);
         } catch (Throwable $e) {
             error_log('[filesviewer] sqlite read: ' . $e->getMessage());
-            return ['ok' => false, 'error' => 'read failed' . ($wal ? ': the database is in wal mode and may be busy' : '')];
+            return ['ok' => false, 'error' => $wal ? 'read failed: the database is in wal mode and may be busy' : 'read failed'];
         }
 
         $more = count($rows) > $lim;
@@ -1376,8 +1491,8 @@ final class FilesViewerEndpoint
         return ['ok' => false, 'error' => 'this path is not on an array disk or a pool'];
     }
 
-    private const BIN_DIR  = '.RecycleBin';
-    private const EVENT_RX = '/^\d{8}-\d{6}-[a-z0-9]{6}$/';
+    public const BIN_DIR   = '.RecycleBin';
+    private const EVENT_RX = '/^\d{8}-\d{6}-[a-z0-9]{6}$/D';
 
     private static function binShareRoot(string $real): ?string
     {
@@ -1416,7 +1531,7 @@ final class FilesViewerEndpoint
 
     private static function opTrash(array $reals): array
     {
-        if (!self::config()['recycle']) return ['ok' => false, 'error' => 'recycle bin is disabled'];
+        if (!self::config()['recycle']) return ['ok' => false, 'bin_off' => true, 'error' => 'the recycle bin is switched off, nothing was deleted'];
 
         $shareRoot = null;
         foreach ($reals as $real) {
@@ -1429,48 +1544,129 @@ final class FilesViewerEndpoint
 
         $basis = @stat($shareRoot);
         $bin   = $shareRoot . '/' . self::BIN_DIR;
-        if (!is_dir($bin)) {
-            @mkdir($bin);
-            if (!is_dir($bin)) return ['ok' => false, 'error' => 'cannot create the recycle bin'];
-        }
+        $made  = !is_dir($bin);
+        if (is_link($bin) || ($made && !@mkdir($bin))) return ['ok' => false, 'error' => 'cannot create the recycle bin, the disk may be full. Nothing was deleted'];
         @chown($bin, 0); @chgrp($bin, 0); @chmod($bin, 0700);
 
         $bs = @stat($bin);
         foreach ($reals as $real) {
             $ps = @stat(dirname($real));
             if ($bs === false || $ps === false || $bs['dev'] !== $ps['dev']) {
+                if ($made) @rmdir($bin);
                 return ['ok' => false, 'error' => 'recycle bin is on a different filesystem, use a permanent delete'];
             }
         }
 
-        $id = date('Ymd-His') . '-' . substr(str_shuffle('abcdefghijklmnopqrstuvwxyz0123456789'), 0, 6);
-        $ev = $bin . '/' . $id;
-        if (!@mkdir($ev)) return ['ok' => false, 'error' => 'cannot create the event folder'];
-        self::inheritDir($ev, $basis);
-
-        $items = []; $failed = [];
+        $items = [];
         foreach ($reals as $real) {
-            $rel    = ltrim(substr($real, strlen($shareRoot)), '/');
-            $parent = dirname($rel);
-            $dest   = ($parent === '.') ? $ev : self::makeDirsInherit($ev, $parent, $basis);
-            if ($dest === null) { $failed[] = basename($real); continue; }
             $st    = @lstat($real);
             $isDir = is_dir($real) && !is_link($real);
-            if (!@rename($real, $ev . '/' . $rel)) { $failed[] = basename($real); continue; }
-            $items[] = ['rel' => $rel, 'original' => $real, 'is_dir' => $isDir,
+            $items[] = ['rel' => substr($real, strlen($shareRoot) + 1), 'original' => $real, 'is_dir' => $isDir,
                         'size' => ($isDir || $st === false) ? null : (int)$st['size']];
         }
 
-        if (!$items) { @rmdir($ev); return ['ok' => false, 'error' => 'nothing could be moved', 'failed' => $failed]; }
+        $id   = date('Ymd-His') . '-' . substr(str_shuffle('abcdefghijklmnopqrstuvwxyz0123456789'), 0, 6);
+        $ev   = $bin . '/' . $id;
+        $data = $ev . '/data';
+        $meta = ['version' => 2, 'deleted_at' => time(), 'share_root' => $shareRoot, 'items' => $items];
+        if (!@mkdir($ev) || !@mkdir($data) || !self::writeIndex($ev . '/event.json', $meta)) {
+            @rmdir($data); @rmdir($ev);
+            if ($made) @rmdir($bin);
+            return ['ok' => false, 'error' => 'the recycle bin cannot be written, the disk may be full. Nothing was deleted'];
+        }
+        self::inheritDir($ev, $basis);
+        self::inheritDir($data, $basis);
 
-        $mf = $ev . '/meta.json';
-        @file_put_contents($mf, json_encode([
-            'version' => 1, 'deleted_at' => time(), 'share_root' => $shareRoot, 'items' => $items,
-        ], JSON_UNESCAPED_SLASHES));
-        if ($basis !== false) { @chown($mf, $basis['uid']); @chgrp($mf, $basis['gid']); @chmod($mf, 0644); }
+        $moved = []; $failed = [];
+        foreach ($items as $it) {
+            $up = dirname($it['rel']);
+            if (($up === '.' || self::makeDirsInherit($data, $up, $basis) !== null) && @rename($it['original'], $data . '/' . $it['rel'])) $moved[] = $it;
+            else $failed[] = basename($it['rel']);
+        }
 
-        self::audit('delete', ['mode' => 'trash', 'event' => $ev, 'items' => count($items)]);
-        return ['ok' => true, 'mode' => 'trash', 'event' => $id, 'moved' => count($items), 'failed' => $failed];
+        if (!$moved) {
+            self::closeEvent($ev, self::eventMeta($ev));
+            self::binTidy($bin);
+            return ['ok' => false, 'error' => 'nothing could be moved', 'failed' => $failed];
+        }
+        if ($failed) self::writeIndex($ev . '/event.json', ['items' => $moved] + $meta);
+
+        self::audit('delete', ['mode' => 'trash', 'event' => $id], array_column($moved, 'original'));
+        return ['ok' => true, 'mode' => 'trash', 'event' => $id, 'moved' => count($moved), 'failed' => $failed];
+    }
+
+    private static function writeIndex(string $file, array $meta): bool
+    {
+        $json = json_encode($meta, JSON_UNESCAPED_SLASHES);
+        $tmp  = $file . '.tmp';
+        if ($json === false || @file_put_contents($tmp, $json) !== strlen($json) || !@chmod($tmp, 0644) || !@rename($tmp, $file)) {
+            @unlink($tmp);
+            return false;
+        }
+        return true;
+    }
+
+    private static function eventMeta(string $ev): array
+    {
+        $old   = file_exists($ev . '/meta.json') || (!is_file($ev . '/event.json') && !is_dir($ev . '/data'));
+        $base  = $old ? $ev : $ev . '/data';
+        $index = $ev . ($old ? '/meta.json' : '/event.json');
+        $share = dirname(dirname($ev));
+        $meta  = json_decode((string)@file_get_contents($index), true);
+        $known = is_array($meta) && is_array($meta['items'] ?? null) && $meta['items'];
+        if (!$known) $meta = ['share_root' => $share, 'items' => self::looseItems($base, $share)];
+        return ['base' => $base, 'index' => $index, 'known' => $known] + $meta;
+    }
+
+    private static function looseItems(string $base, string $share, string $rel = ''): array
+    {
+        $out = [];
+        foreach (@scandir($base . $rel) ?: [] as $e) {
+            if ($e === '.' || $e === '..') continue;
+            $r     = $rel . '/' . $e;
+            $isDir = is_dir($base . $r) && !is_link($base . $r);
+            $size  = $isDir ? null : (int)(@lstat($base . $r)['size'] ?? 0);
+            if ($r === '/meta.json' && $size === 0) continue;
+            if ($isDir && is_dir($share . $r) && !is_link($share . $r)) $out = array_merge($out, self::looseItems($base, $share, $r));
+            else $out[] = ['rel' => substr($r, 1), 'is_dir' => $isDir, 'size' => $size];
+        }
+        return $out;
+    }
+
+    private static function eventHome(string $ev): array
+    {
+        $meta  = self::eventMeta($ev);
+        $root  = dirname(dirname($ev));
+        $share = basename($root);
+        foreach ([(string)($meta['share_root'] ?? ''), '/mnt/user/' . $share] as $home) {
+            if ($meta['known'] && $home === $root) break;
+            if ($home === $root || basename($home) !== $share) continue;
+            $at   = self::eventPath($home . '/' . self::BIN_DIR . '/' . basename($ev));
+            $seen = $at !== null ? self::eventMeta($at) : null;
+            if ($seen !== null && ($seen['known'] || !$meta['known'])) return [$at, $seen];
+        }
+        return [$ev, $meta];
+    }
+
+    private static function dropEmpty(string $dir): bool
+    {
+        if (is_link($dir) || !is_dir($dir)) return false;
+        foreach (@scandir($dir) ?: [] as $e) {
+            if ($e !== '.' && $e !== '..' && !self::dropEmpty($dir . '/' . $e)) return false;
+        }
+        return @rmdir($dir);
+    }
+
+    private static function closeEvent(string $ev, array $meta): bool
+    {
+        foreach (@scandir($meta['base']) ?: [] as $e) {
+            $p = $meta['base'] . '/' . $e;
+            if ($e === '.' || $e === '..' || ($p === $meta['index'] && is_file($p))) continue;
+            if (!self::dropEmpty($p)) return false;
+        }
+        if (is_file($meta['index'])) @unlink($meta['index']);
+        if ($meta['base'] !== $ev) @rmdir($meta['base']);
+        return @rmdir($ev);
     }
 
     private static function recycleBins(string $scope, string $path): array
@@ -1480,12 +1676,12 @@ final class FilesViewerEndpoint
             $sr   = ($real !== null) ? self::binScopeRoot($real) : null;
             if ($sr === null) return [];
             $b = $sr . '/' . self::BIN_DIR;
-            return is_dir($b) ? [$b] : [];
+            return is_dir($b) && !is_link($b) ? [$b] : [];
         }
         $out = [];
         foreach ((array)glob('/mnt/*/*/' . self::BIN_DIR, GLOB_NOSORT) as $b) {
             if (strpos($b, '/mnt/user0/') === 0) continue;
-            if (is_dir($b)) $out[$b] = true;
+            if (is_dir($b) && !is_link($b)) $out[$b] = true;
         }
         return array_keys($out);
     }
@@ -1498,33 +1694,30 @@ final class FilesViewerEndpoint
         $events = [];
         foreach ($bins as $bin) {
             foreach (scandir($bin, SCANDIR_SORT_DESCENDING) ?: [] as $e) {
-                if (!preg_match(self::EVENT_RX, $e)) continue;
-                $ed = $bin . '/' . $e;
-                if (!is_dir($ed)) continue;
-                $meta  = json_decode((string)@file_get_contents($ed . '/meta.json'), true);
-                $items = is_array($meta['items'] ?? null) ? $meta['items'] : [];
+                if (!preg_match(self::EVENT_RX, $e) || isset($events[$e]) || !is_dir($bin . '/' . $e)) continue;
+                [$ed, $meta] = self::eventHome($bin . '/' . $e);
+                $items = $meta['items'];
+                if (!$items) continue;
                 $names = []; $size = 0; $sized = true;
                 foreach ($items as $it) {
                     $names[] = basename((string)($it['rel'] ?? ''));
                     if (isset($it['size'])) $size += (int)$it['size']; else $sized = false;
                 }
-                $home    = (string)($meta['share_root'] ?? '');
-                $foreign = ($home !== '' && $home !== dirname($bin)) ? $home : '';
+                $root = dirname(dirname($ed));
 
-                $row = [
+                $events[$e] = [
                     'id'         => $e,
                     'event'      => $ed,
-                    'share'      => basename(dirname($bin)),
-                    'origin'     => dirname($bin),
-                    'foreign'    => $foreign,
-                    'deleted_at' => (int)($meta['deleted_at'] ?? @filemtime($ed)),
+                    'share'      => basename($root),
+                    'origin'     => $root,
+                    'foreign'    => self::foreignHome($meta, $root),
+                    'deleted_at' => (int)($meta['deleted_at'] ?? self::eventTime($e, $ed)),
                     'count'      => count($items),
                     'kind'       => count($items) === 1 ? (!empty($items[0]['is_dir']) ? 'dir' : 'file') : 'multi',
                     'names'      => array_slice($names, 0, 3),
                     'size'       => $size,
                     'size_partial' => !$sized,
                 ];
-                if (!isset($events[$e]) || strpos($ed, '/mnt/user/') === 0) $events[$e] = $row;
             }
         }
         krsort($events);
@@ -1537,12 +1730,18 @@ final class FilesViewerEndpoint
                 'enabled' => $cfg['recycle'], 'days' => $cfg['recycle_days']];
     }
 
-    private static function eventPath(string $req): ?string
+    private static function foreignHome(array $meta, string $root): string
     {
-        if ($req === '' || strpos($req, "\0") !== false || strpos($req, '..') !== false) return null;
+        $home = (string)($meta['share_root'] ?? '');
+        return ($home !== '' && basename($home) !== basename($root) && is_dir($home)) ? $home : '';
+    }
+
+    public static function eventPath(string $req): ?string
+    {
+        if ($req === '' || strpos($req, "\0") !== false || self::goesUp($req)) return null;
         $rp = @realpath($req);
         if ($rp === false) return null;
-        $rx = '#^/mnt/[^/]+/[^/]+/' . preg_quote(self::BIN_DIR, '#') . '/\d{8}-\d{6}-[a-z0-9]{6}$#';
+        $rx = '#^/mnt/[^/]+/[^/]+/' . preg_quote(self::BIN_DIR, '#') . '/\d{8}-\d{6}-[a-z0-9]{6}$#D';
         return preg_match($rx, $rp) ? $rp : null;
     }
 
@@ -1551,89 +1750,217 @@ final class FilesViewerEndpoint
         $ev = self::eventPath((string)($_POST['event'] ?? ''));
         if ($ev === null) return ['ok' => false, 'error' => 'event not found'];
 
-        $shareRoot = dirname(dirname($ev));
-        $meta  = json_decode((string)@file_get_contents($ev . '/meta.json'), true);
-        $items = is_array($meta['items'] ?? null) ? $meta['items'] : null;
-        if (!$items) return ['ok' => false, 'error' => 'event metadata is missing'];
+        [$ev, $meta] = self::eventHome($ev);
+        if (!$meta['items']) return ['ok' => false, 'error' => 'there is nothing left in it'];
 
-        $home = (string)($meta['share_root'] ?? '');
-        if ($home !== '' && $home !== $shareRoot) {
-            return ['ok' => false, 'error' => 'these items were deleted from ' . basename($home) .
-                    ', so they cannot be put back from here. Move this bin folder back into that share first.'];
+        $shareRoot = dirname(dirname($ev));
+        $home      = self::foreignHome($meta, $shareRoot);
+        if ($home !== '') {
+            return ['ok' => false, 'args' => ['name' => basename($home)],
+                    'error' => 'these items were deleted from {name}, so they cannot be put back from here. Move this bin folder back into that share first.'];
         }
 
         $basis = @stat($shareRoot);
-        $done = 0; $failed = []; $left = [];
-        foreach ($items as $it) {
-            $rel  = (string)($it['rel'] ?? '');
-            $dest = (string)($it['original'] ?? '');
-            if ($rel === '' || strpos($rel, '..') !== false ||
-                strpos($dest, '..') !== false || strpos($dest, $shareRoot . '/') !== 0) {
-                $failed[] = $rel; $left[] = $it; continue;
-            }
-            $src = $ev . '/' . $rel;
+        $done = []; $failed = []; $left = [];
+        foreach ($meta['items'] as $it) {
+            $rel = (string)($it['rel'] ?? '');
+            if ($rel === '' || self::goesUp($rel)) { $failed[] = $rel; $left[] = $it; continue; }
+            $src  = $meta['base'] . '/' . $rel;
+            $dest = $shareRoot . '/' . $rel;
+            if ($meta['known'] && $src === $meta['index']) { $failed[] = $rel . ' - lost, an older version of the plugin wrote over it'; continue; }
             if (!@file_exists($src) && !@is_link($src)) { $failed[] = $rel . ' - missing'; continue; }
             $dp = dirname($dest);
-            if (!is_dir($dp) &&
-                self::makeDirsInherit($shareRoot, ltrim(substr($dp, strlen($shareRoot)), '/'), $basis) === null) {
+            if (!is_dir($dp) && self::makeDirsInherit($shareRoot, dirname($rel), $basis) === null) {
                 $failed[] = $rel; $left[] = $it; continue;
             }
             if (file_exists($dest) || is_link($dest)) $dest = self::freeNamePath($dp, basename($dest));
             if (!@rename($src, $dest)) { $failed[] = $rel; $left[] = $it; continue; }
-            $done++;
+            $done[] = $dest;
         }
 
-        if (!$left) {
-            self::removeTree($ev);
+        if (!$left && self::closeEvent($ev, $meta)) {
             self::binTidy(dirname($ev));
-        } else {
-            @file_put_contents($ev . '/meta.json', json_encode([
-                'version' => 1, 'deleted_at' => (int)($meta['deleted_at'] ?? time()),
-                'share_root' => ($meta['share_root'] ?? $shareRoot), 'items' => $left,
-            ], JSON_UNESCAPED_SLASHES));
+        } elseif ($meta['known']) {
+            self::writeIndex($meta['index'], ['version' => (int)($meta['version'] ?? 1), 'deleted_at' => (int)($meta['deleted_at'] ?? time()),
+                                              'share_root' => $meta['share_root'] ?? $shareRoot, 'items' => $left]);
         }
 
-        self::audit('recycle_restore', ['event' => $ev, 'restored' => $done, 'failed' => count($failed)]);
+        self::audit('recycle_restore', ['event' => basename($ev), 'failed' => count($failed)], $done ?: [null]);
         if (!$done) return ['ok' => false, 'error' => 'nothing could be restored', 'failed' => $failed];
-        return ['ok' => true, 'restored' => $done, 'failed' => $failed];
+        return ['ok' => true, 'restored' => count($done), 'failed' => $failed];
     }
 
     public static function recyclePurge(): array
     {
-        $mode = (string)($_POST['mode'] ?? '');
-        @set_time_limit(0);
+        $mode  = (string)($_POST['mode'] ?? '');
+        $scope = ((string)($_POST['scope'] ?? 'all')) === 'share' ? 'share' : 'all';
+
+        if ($mode === 'expired') return self::purgeExpired(self::recycleBins($scope, (string)($_POST['path'] ?? '')));
 
         if ($mode === 'event') {
             $ev = self::eventPath((string)($_POST['event'] ?? ''));
             if ($ev === null) return ['ok' => false, 'error' => 'event not found'];
-            if (!self::removeTree($ev)) return ['ok' => false, 'error' => 'purge failed or incomplete'];
-            self::binTidy(dirname($ev));
-            self::audit('recycle_purge', ['event' => $ev]);
-            return ['ok' => true, 'purged' => 1];
+            $events = [$ev];
+        } elseif ($mode === 'all') {
+            $events = self::binEvents(self::recycleBins($scope, (string)($_POST['path'] ?? '')));
+        } else {
+            return ['ok' => false, 'error' => 'bad purge mode'];
         }
-        if ($mode !== 'expired' && $mode !== 'all') return ['ok' => false, 'error' => 'bad purge mode'];
 
-        $scope = ((string)($_POST['scope'] ?? 'all')) === 'share' ? 'share' : 'all';
-        $bins  = self::recycleBins($scope, (string)($_POST['path'] ?? ''));
-        $days  = self::config()['recycle_days'];
+        $id = self::jobNewId();
+        if (!self::jobSpawn($id, ['op' => 'recycle_purge', 'sources' => $events])) return ['ok' => false, 'error' => 'could not start the job'];
+        self::audit('recycle_purge', ['mode' => $mode, 'job' => $id], $events ?: [null]);
+        return ['ok' => true, 'job' => $id];
+    }
 
-        if ($mode === 'expired' && $days === 'never') return ['ok' => true, 'purged' => 0];
-        $cut = time() - (int)$days * 86400;
+    private static function purgeExpired(array $bins): array
+    {
+        $days = self::config()['recycle_days'];
+        if ($days === 'never') return ['ok' => true, 'purged' => 0];
 
-        $n = 0; $bad = 0;
+        @set_time_limit(0);
+        $gone = []; $bad = 0;
+        foreach (self::binEvents($bins, time() - (int)$days * 86400) as $ev) {
+            if (self::removeTree($ev)) $gone[] = $ev; else $bad++;
+        }
+        self::sweepBins($bins, array_map('dirname', $gone));
+        if ($gone) self::audit('recycle_purge', ['mode' => 'expired'], $gone);
+        return $bad ? ['ok' => false, 'error' => 'some events could not be purged', 'purged' => count($gone)]
+                    : ['ok' => true, 'purged' => count($gone)];
+    }
+
+    private static function binEvents(array $bins, ?int $before = null): array
+    {
+        $out = [];
         foreach ($bins as $bin) {
-            foreach (scandir($bin) ?: [] as $e) {
-                if (!preg_match(self::EVENT_RX, $e)) continue;
+            foreach (@scandir($bin) ?: [] as $e) {
                 $ed = $bin . '/' . $e;
-                if (!file_exists($ed) && !is_link($ed)) continue;
-                if ($mode === 'expired' && self::eventTime($e, $ed) > $cut) continue;
-                if (self::removeTree($ed)) $n++; else $bad++;
+                if (!preg_match(self::EVENT_RX, $e) || is_link($ed) || !is_dir($ed)) continue;
+                [$at, $meta] = self::eventHome($ed);
+                if (!$meta['items'] || ($before !== null && (!self::ownEvent($at) || self::eventTime($e, $at) > $before))) continue;
+                $out[$at] = true;
             }
-            self::binTidy($bin);
         }
-        self::audit('recycle_purge', ['mode' => $mode, 'purged' => $n]);
-        return $bad ? ['ok' => false, 'error' => 'some events could not be purged', 'purged' => $n]
-                    : ['ok' => true, 'purged' => $n];
+        return array_keys($out);
+    }
+
+    public static function sweepBins(array $bins, array $ours = []): void
+    {
+        foreach ($bins as $bin) {
+            $mine = in_array($bin, $ours, true);
+            foreach (@scandir($bin) ?: [] as $e) {
+                $ed = $bin . '/' . $e;
+                if (!preg_match(self::EVENT_RX, $e) || is_link($ed) || !is_dir($ed)) continue;
+                $mine = true;
+                if (!self::eventHome($ed)[1]['items']) self::closeEvent($ed, self::eventMeta($ed));
+            }
+            if ($mine || self::ownBin($bin)) self::binTidy($bin);
+        }
+    }
+
+    private static function ownBin(string $bin): bool
+    {
+        $st = @stat($bin);
+        return $st !== false && $st['uid'] === 0 && ($st['mode'] & 07777) === 0700;
+    }
+
+    private static function ownEvent(string $ev): bool
+    {
+        return is_dir($ev . '/data') || is_file($ev . '/event.json') || is_file($ev . '/meta.json') || self::ownBin(dirname($ev));
+    }
+
+    private const BINS_SEEN = '/tmp/filesviewer/bins.json';
+
+    public static function purgeAwake(): array
+    {
+        $days = self::config()['recycle_days'];
+        if ($days === 'never') return ['ok' => true, 'purged' => 0];
+
+        @set_time_limit(0);
+        $before = time() - (int)$days * 86400;
+        $until  = time() + 60;
+        $today  = date('Y-m-d');
+        $seen   = (array)json_decode((string)@file_get_contents(self::BINS_SEEN), true);
+        $gone   = []; $bad = 0;
+        foreach (self::awakeDisks() as $root => $writable) {
+            if (time() > $until) break;
+            [$day, $due] = (array)($seen[$root] ?? []) + ['', false];
+            if ($day === $today && !($due && $writable)) continue;
+            $seen[$root] = [$today, false];
+            if (@file_put_contents(self::BINS_SEEN, json_encode($seen)) === false) break;
+
+            $old = self::expiredOn($root, $before);
+            if ($old && !$writable) {
+                $seen[$root] = [$today, true];
+                @file_put_contents(self::BINS_SEEN, json_encode($seen));
+                continue;
+            }
+            foreach ($old as $ev) if (self::removeTree($ev)) $gone[] = $ev; else $bad++;
+            foreach (array_unique(array_map('dirname', $old)) as $bin) self::binTidy($bin);
+        }
+        if ($gone) self::audit('recycle_purge', ['mode' => 'expired'], $gone);
+        return $bad ? ['ok' => false, 'error' => 'some events could not be purged', 'purged' => count($gone)]
+                    : ['ok' => true, 'purged' => count($gone)];
+    }
+
+    private static function expiredOn(string $root, int $before): array
+    {
+        $homes = [$root];
+        if (strpos($root, '/mnt/disks/') !== 0) {
+            $homes = [];
+            foreach (@scandir($root) ?: [] as $e) if ($e[0] !== '.' && !is_link($root . '/' . $e)) $homes[] = $root . '/' . $e;
+        }
+        $out = [];
+        foreach ($homes as $home) {
+            $bin = $home . '/' . self::BIN_DIR;
+            if (is_link($bin) || !is_dir($bin)) continue;
+            foreach (@scandir($bin) ?: [] as $e) {
+                $ev = $bin . '/' . $e;
+                if (!preg_match(self::EVENT_RX, $e) || is_link($ev) || !is_dir($ev)) continue;
+                if (self::eventTime($e, $ev) <= $before && self::ownEvent($ev)) $out[] = $ev;
+            }
+        }
+        return $out;
+    }
+
+    private static function awakeDisks(): array
+    {
+        $ini   = array_filter(self::cachedIniRead('/var/local/emhttp/disks.ini', true), 'is_array');
+        $write = (self::cachedIniRead(self::VAR_INI)['md_write_method'] ?? '') === '1' ? ['Parity', 'Data'] : ['Parity'];
+        $off   = []; $ready = true;
+        foreach ($ini as $sec => $d) {
+            if (($d['spundown'] ?? '') !== '1') continue;
+            $off[] = (string)($d['name'] ?? $sec);
+            if (in_array($d['type'] ?? '', $write, true)) $ready = false;
+        }
+
+        $out = [];
+        foreach ($ini as $sec => $d) {
+            $name = (string)($d['name'] ?? $sec);
+            $pool = ($d['type'] ?? '') === 'Cache';
+            if (!$pool && (($d['type'] ?? '') !== 'Data' || ($d['status'] ?? '') !== 'DISK_OK')) continue;
+            if (!preg_match('/^[A-Za-z0-9_.-]+$/D', $name)) continue;
+            if (preg_grep('/^' . preg_quote($name, '/') . ($pool ? '(\\d+|~.*)?' : '') . '$/D', $off) || !is_dir('/mnt/' . $name)) continue;
+            $out['/mnt/' . $name] = $pool || $ready;
+        }
+
+        $spin = array_column(array_filter(self::cachedIniRead('/var/local/emhttp/devs.ini', true), 'is_array'), 'spundown', 'device');
+        foreach ($spin ? (@file('/proc/mounts') ?: []) : [] as $line) {
+            [$dev, $at] = array_map('stripcslashes', explode(' ', $line, 3)) + ['', ''];
+            if (!preg_match('#^/mnt/disks/[^/]+$#D', $at)) continue;
+            $disk = self::diskBehind($dev);
+            if ($disk !== '' && ($spin[$disk] ?? '') === '0') $out[$at] = true;
+        }
+        return $out;
+    }
+
+    private static function diskBehind(string $dev): string
+    {
+        $name = strpos($dev, '/dev/') === 0 ? basename((string)@realpath($dev)) : '';
+        if ($name === '') return '';
+        foreach (@glob('/sys/class/block/' . $name . '/slaves/*') ?: [] as $up) $name = basename($up);
+        $at = (string)@realpath('/sys/class/block/' . $name);
+        return is_file($at . '/partition') ? basename(dirname($at)) : $name;
     }
 
     private static function eventTime(string $id, string $dir): int
@@ -1664,15 +1991,54 @@ final class FilesViewerEndpoint
             return ['ok' => false, 'error' => 'not valid UTF-8 text'];
         }
 
-        return ['ok' => true, 'content' => $content, 'mtime' => (int)@filemtime($real), 'size' => $size];
+        return ['ok' => true, 'content' => $content, 'ver' => hash('sha256', $content), 'size' => $size];
+    }
+
+    private static function changedSince(string $real, string $ver, int $mtime): bool
+    {
+        clearstatcache(true, $real);
+        if ($ver === '') return $mtime !== 0 && @filemtime($real) !== $mtime;
+        return (int)@filesize($real) > self::EDIT_MAX_BYTES || @hash_file('sha256', $real) !== $ver;
+    }
+
+    public const XA_KEEP = '^(user|security|trusted)\.';
+
+    public static function readAttrs(array $paths): array
+    {
+        $p = @proc_open(array_merge(['getfattr', '-h', '-d', '-m', self::XA_KEEP, '-e', 'base64', '--absolute-names', '--'], $paths),
+                        [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $io);
+        if (!is_resource($p)) return [];
+        $out = (string)stream_get_contents($io[1]);
+        fclose($io[1]);
+        proc_close($p);
+
+        $got = [];
+        foreach (explode("\n\n", $out) as $rec) {
+            $rec = explode("\n", $rec, 2);
+            if (strpos($rec[0], '# file: ') !== 0 || ($rec[1] ?? '') === '') continue;
+            $path = preg_replace_callback('/\\\\([0-7]{3})/', static function ($m) { return chr((int)octdec($m[1])); }, substr($rec[0], 8));
+            $got[$path] = preg_replace('/=0s$/m', '=""', $rec[1]);
+        }
+        return $got;
+    }
+
+    public static function writeAttrs(array $set): void
+    {
+        $p = @proc_open(['setfattr', '-h', '--restore=-'],
+                        [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $io);
+        if (!is_resource($p)) return;
+        foreach ($set as $path => $attrs) {
+            $name = preg_replace_callback('/[\\\\\r\n]/', static function ($m) { return sprintf('\\%03o', ord($m[0])); }, (string)$path);
+            @fwrite($io[0], '# file: ' . $name . "\n" . $attrs . "\n\n");
+        }
+        fclose($io[0]);
+        proc_close($p);
     }
 
     private static function opSave(): array
     {
         $path    = (string)($_POST['path'] ?? '');
         $content = (string)($_POST['content'] ?? '');
-        $baseMt  = isset($_POST['mtime']) ? (int)$_POST['mtime'] : 0;
-        $force   = !empty($_POST['force']);
 
         $real = self::safePath($path, 'file');
         if ($real === null) return ['ok' => false, 'error' => 'path not allowed'];
@@ -1681,44 +2047,60 @@ final class FilesViewerEndpoint
         $st = @stat($real);
         if ($st === false) return ['ok' => false, 'error' => 'file not found'];
 
-        if (!$force && $baseMt && (int)$st['mtime'] !== $baseMt) {
-            return ['ok' => false, 'stale' => true, 'error' => 'the file changed on disk since you opened it'];
-        }
-
         $tmp = dirname($real) . '/.fvsave.' . bin2hex(random_bytes(6));
         if (@file_put_contents($tmp, $content) === false) { @unlink($tmp); return ['ok' => false, 'error' => 'could not write']; }
 
         @chown($tmp, $st['uid']);
         @chgrp($tmp, $st['gid']);
         @chmod($tmp, $st['mode'] & 07777);
+        $attrs = self::readAttrs([$real])[$real] ?? '';
+        if ($attrs !== '') self::writeAttrs([$tmp => $attrs]);
 
+        if (empty($_POST['force']) && self::changedSince($real, (string)($_POST['ver'] ?? ''), (int)($_POST['mtime'] ?? 0))) {
+            @unlink($tmp);
+            return ['ok' => false, 'stale' => true, 'error' => 'the file changed on disk since you opened it'];
+        }
         if (!@rename($tmp, $real)) { @unlink($tmp); return ['ok' => false, 'error' => 'could not save']; }
 
-        clearstatcache(true, $real);
         self::audit('save', ['path' => $real, 'bytes' => strlen($content)]);
-        return ['ok' => true, 'mtime' => (int)@filemtime($real), 'size' => strlen($content)];
+        return ['ok' => true, 'ver' => hash('sha256', $content), 'size' => strlen($content)];
     }
 
-    private static function opChmod(): array
+    private static function opPerms(string $op): array
     {
-        $path = (string)($_POST['path'] ?? '');
-        $modeRaw = (string)($_POST['mode'] ?? '');
-        $recursive = !empty($_POST['recursive']);
+        $spec = ['op' => $op, 'deep' => $op === 'newperms' || !empty($_POST['recursive']), 'uid' => -1, 'gid' => -1];
+        if ($op === 'chmod') {
+            $mode = self::parseMode((string)($_POST['mode'] ?? ''));
+            if ($mode === null) return ['ok' => false, 'error' => 'invalid mode'];
+            $spec['file'] = $spec['dir'] = $mode;
+        } elseif ($op === 'chown') {
+            $user  = trim((string)($_POST['user'] ?? ''));
+            $group = trim((string)($_POST['group'] ?? ''));
+            if ($user === '' && $group === '') return ['ok' => false, 'error' => 'nothing to change'];
+            if ($user !== '')  $spec['uid'] = self::resolveUid($user);
+            if ($group !== '') $spec['gid'] = self::resolveGid($group);
+            if ($spec['uid'] === null) return ['ok' => false, 'error' => 'unknown user'];
+            if ($spec['gid'] === null) return ['ok' => false, 'error' => 'unknown group'];
+        } else {
+            $spec['uid'] = self::resolveUid('nobody');
+            $spec['gid'] = self::resolveGid('users');
+            if ($spec['uid'] === null || $spec['gid'] === null) return ['ok' => false, 'error' => 'the nobody user or the users group is missing'];
+            $spec['file'] = 0666;
+            $spec['dir']  = 0777;
+        }
 
-        $real = self::safePath($path, '');
-        if ($real === null) return ['ok' => false, 'error' => 'path not allowed'];
-        if (self::isRootPath($real)) return ['ok' => false, 'error' => 'cannot change a root'];
+        $list = json_decode((string)($_POST['paths'] ?? ''), true);
+        if (!is_array($list)) $list = [$_POST['path'] ?? ''];
+        $spec['sources'] = array_values(array_filter($list, 'is_string'));
+        $reals = array_values(array_filter(array_map([self::class, 'safeEntry'], $spec['sources'])));
+        if (!$reals) return ['ok' => false, 'error' => 'path not allowed'];
+        if ($op !== 'newperms' && self::allLinks($reals)) return ['ok' => false, 'error' => 'links are left as they are'];
 
-        $mode = self::parseMode($modeRaw);
-        if ($mode === null) return ['ok' => false, 'error' => 'invalid mode'];
-
-        @set_time_limit(0);
-        $ok = ($recursive && is_dir($real)) ? self::chmodTree($real, $mode) : @chmod($real, $mode);
-        if (!$ok) return ['ok' => false, 'error' => 'chmod failed or incomplete'];
-
-        clearstatcache(true, $real);
-        self::audit('chmod', ['path' => $real, 'mode' => sprintf('%04o', $mode), 'recursive' => $recursive ? 1 : 0]);
-        return ['ok' => true, 'path' => $real, 'mode' => sprintf('%04o', $mode), 'perms' => self::permString((int)@fileperms($real))];
+        $id = self::jobNewId();
+        if (!self::jobSpawn($id, $spec)) return ['ok' => false, 'error' => 'could not start the job'];
+        $set = $op === 'chmod' ? ['mode' => sprintf('%04o', $mode)] : ($op === 'chown' ? ['uid' => $spec['uid'], 'gid' => $spec['gid']] : []);
+        self::audit($op, $set + ['recursive' => $spec['deep'] ? 1 : 0, 'job' => $id], $reals);
+        return ['ok' => true, 'job' => $id];
     }
 
     private static function parseMode(string $s): ?int
@@ -1726,51 +2108,6 @@ final class FilesViewerEndpoint
         $s = trim($s);
         if (!preg_match('/^0?[0-7]{3,4}$/', $s)) return null;
         return octdec($s) & 07777;
-    }
-
-    private static function chmodTree(string $path, int $mode): bool
-    {
-        if (is_link($path)) return true;
-        $ok = true;
-        if (is_dir($path)) {
-            foreach (scandir($path) ?: [] as $e) {
-                if ($e === '.' || $e === '..') continue;
-                $ok = self::chmodTree($path . DIRECTORY_SEPARATOR . $e, $mode) && $ok;
-            }
-        }
-        return @chmod($path, $mode) && $ok;
-    }
-
-    private static function opChown(): array
-    {
-        $path = (string)($_POST['path'] ?? '');
-        $userRaw  = trim((string)($_POST['user'] ?? ''));
-        $groupRaw = trim((string)($_POST['group'] ?? ''));
-        $recursive = !empty($_POST['recursive']);
-
-        $real = self::safePath($path, '');
-        if ($real === null) return ['ok' => false, 'error' => 'path not allowed'];
-        if (self::isRootPath($real)) return ['ok' => false, 'error' => 'cannot change a root'];
-
-        $uid = $userRaw  === '' ? -1 : self::resolveUid($userRaw);
-        $gid = $groupRaw === '' ? -1 : self::resolveGid($groupRaw);
-        if ($uid === null) return ['ok' => false, 'error' => 'unknown user'];
-        if ($gid === null) return ['ok' => false, 'error' => 'unknown group'];
-        if ($uid === -1 && $gid === -1) return ['ok' => false, 'error' => 'nothing to change'];
-
-        @set_time_limit(0);
-        $ok = ($recursive && is_dir($real)) ? self::chownTree($real, $uid, $gid) : self::chownOne($real, $uid, $gid);
-        if (!$ok) return ['ok' => false, 'error' => 'chown failed or incomplete'];
-
-        clearstatcache(true, $real);
-        $st = @stat($real);
-        self::audit('chown', ['path' => $real, 'uid' => $uid, 'gid' => $gid, 'recursive' => $recursive ? 1 : 0]);
-        return [
-            'ok'    => true,
-            'path'  => $real,
-            'owner' => $st ? self::uidName((int)$st['uid']) : '',
-            'group' => $st ? self::gidName((int)$st['gid']) : '',
-        ];
     }
 
     private static function resolveUid(string $s): ?int
@@ -1786,56 +2123,13 @@ final class FilesViewerEndpoint
         return null;
     }
 
-    private static function chownOne(string $path, int $uid, int $gid): bool
+    public static function chownOne(string $path, int $uid, int $gid): bool
     {
         $link = is_link($path);
         $ok = true;
         if ($uid !== -1) $ok = ($link ? @lchown($path, $uid) : @chown($path, $uid)) && $ok;
         if ($gid !== -1) $ok = ($link ? @lchgrp($path, $gid) : @chgrp($path, $gid)) && $ok;
         return $ok;
-    }
-    private static function chownTree(string $path, int $uid, int $gid): bool
-    {
-        $ok = self::chownOne($path, $uid, $gid);
-        if (!is_link($path) && is_dir($path)) {
-            foreach (scandir($path) ?: [] as $e) {
-                if ($e === '.' || $e === '..') continue;
-                $ok = self::chownTree($path . DIRECTORY_SEPARATOR . $e, $uid, $gid) && $ok;
-            }
-        }
-        return $ok;
-    }
-
-    private static function opNewPerms(): array
-    {
-        $real = self::safePath((string)($_POST['path'] ?? ''), '');
-        if ($real === null) return ['ok' => false, 'error' => 'path not allowed'];
-        if (self::isRootPath($real)) return ['ok' => false, 'error' => 'cannot change a root'];
-
-        $uid = self::resolveUid('nobody');
-        $gid = self::resolveGid('users');
-        if ($uid === null || $gid === null) return ['ok' => false, 'error' => 'the nobody user or the users group is missing'];
-
-        @set_time_limit(0);
-        $ok = self::newPermsTree($real, $uid, $gid);
-        clearstatcache(true, $real);
-        self::audit('newperms', ['path' => $real]);
-        if (!$ok) return ['ok' => false, 'error' => 'some entries could not be changed'];
-        return ['ok' => true, 'path' => $real];
-    }
-
-    private static function newPermsTree(string $path, int $uid, int $gid): bool
-    {
-        if (is_link($path)) return true;
-        $ok = self::chownOne($path, $uid, $gid);
-        if (is_dir($path)) {
-            foreach (scandir($path) ?: [] as $e) {
-                if ($e === '.' || $e === '..' || $e === self::BIN_DIR) continue;
-                $ok = self::newPermsTree($path . DIRECTORY_SEPARATOR . $e, $uid, $gid) && $ok;
-            }
-            return @chmod($path, 0777) && $ok;
-        }
-        return @chmod($path, 0666) && $ok;
     }
 
     private const HASH_ALGOS = ['sha256', 'sha1', 'md5', 'sha512'];
@@ -1870,13 +2164,17 @@ final class FilesViewerEndpoint
 
         $sources = [];
         foreach ($list as $p) {
-            $real = self::safePath((string)$p, '');
+            $real = self::safeEntry((string)$p);
             if ($real === null) return ['ok' => false, 'error' => 'a source path is not allowed'];
-            if (self::isRootPath($real)) return ['ok' => false, 'error' => 'cannot ' . $op . ' a root'];
+            if (self::isRootPath($real)) return ['ok' => false, 'error' => $op === 'move' ? 'cannot move a root' : 'cannot copy a root'];
             if ($op === 'move' && self::isMountPoint($real)) return ['ok' => false, 'error' => 'cannot move a mounted share or disk'];
-            if ($real === $dest)        return ['ok' => false, 'error' => 'source and destination are the same'];
-            if (is_dir($real) && strpos($dest . '/', rtrim($real, '/') . '/') === 0) {
-                return ['ok' => false, 'error' => 'cannot ' . $op . ' a folder into itself'];
+            $into = self::twin($dest, $real);
+            if (!is_link($real) && is_dir($into) && strpos($into . '/', $real . '/') === 0) {
+                return ['ok' => false, 'error' => $op === 'move' ? 'cannot move a folder into itself' : 'cannot copy a folder into itself'];
+            }
+            if (self::ontoItself($real, $dest . '/' . basename($real), $op, $conflict)) {
+                return ['ok' => false, 'args' => ['name' => basename($real)], 'error' => dirname($real) === $dest ? '{name} is already in that folder'
+                    : '{name} is already in that folder, /mnt/user shows the same files as the disks. To change its disk, start from the disk it is on.'];
             }
             $sources[] = $real;
         }
@@ -1888,7 +2186,7 @@ final class FilesViewerEndpoint
         if (!self::jobSpawn($id, ['op' => $op, 'sources' => $sources, 'dest' => $dest, 'conflict' => $conflict])) {
             return ['ok' => false, 'error' => 'could not start the job'];
         }
-        self::audit($op, ['dest' => $dest, 'count' => count($sources), 'conflict' => $conflict]);
+        self::audit($op, ['dest' => $dest, 'conflict' => $conflict, 'job' => $id], $sources);
         return ['ok' => true, 'job' => $id];
     }
 
@@ -1899,7 +2197,7 @@ final class FilesViewerEndpoint
         $userMix = false; $crossFs = false;
         foreach ($sources as $s) {
             if (self::isUserShare(self::mountRoot($s)) xor self::isUserShare($destMount)) $userMix = true;
-            if ((@stat($s)['dev'] ?? -2) !== $destDev) $crossFs = true;
+            if ((@lstat($s)['dev'] ?? -2) !== $destDev) $crossFs = true;
         }
         if ($userMix) {
             return 'This crosses the user share and a physical disk or pool. On Unraid that can corrupt or lose data. Continue only if you are sure.';
@@ -1919,13 +2217,43 @@ final class FilesViewerEndpoint
         return (bool)preg_match('#^/mnt/user[0-9]*$#', $mount);
     }
 
+    private static function twin(string $path, string $other): string
+    {
+        $from = self::mountRoot($path);
+        $to   = self::mountRoot($other);
+        if ($from === $to || (!self::isUserShare($from) && !self::isUserShare($to))) return $path;
+        return $to . substr($path, strlen($from));
+    }
+
+    public static function ontoItself(string $src, string $target, string $op, string $conflict): bool
+    {
+        if (self::twin($target, $src) !== $src) return false;
+        return $op === 'move' || ($conflict === 'overwrite' && (file_exists($target) || is_link($target)));
+    }
+
+    public static function tidy(string $dir, string $mine = ''): void
+    {
+        foreach (@scandir($dir, SCANDIR_SORT_NONE) ?: [] as $e) {
+            if (!preg_match('/^\.fv(?:(?:copy|compress)-([a-f0-9]{16})\.part|upload-[a-z0-9]{12}\.part|save\.[a-f0-9]{12}|extract-([a-f0-9]{16}))$/D', $e, $m)) continue;
+            $id = ($m[1] ?? '') . ($m[2] ?? '');
+            if ($id !== '' && $id === $mine) continue;
+            $old   = $dir . '/' . $e;
+            $state = (string)(self::jobRead($id)['state'] ?? '');
+            if (in_array($state, ['queued', 'running'], true)) continue;
+            if ($state === '' && (int)(@lstat($old)['mtime'] ?? 0) > time() - 86400) continue;
+            if (self::removeTree($old)) self::audit('cleanup', ['path' => $old]);
+        }
+    }
+
     private static function opJobCancel(): array
     {
         $dir = self::jobDir((string)($_POST['id'] ?? ''));
-        if ($dir === null) return ['ok' => false, 'error' => 'no such job'];
-        @file_put_contents($dir . '/cancel', '1');
+        if ($dir === null || !is_dir($dir)) return ['ok' => false, 'error' => 'no such job'];
+        if (@file_put_contents($dir . '/cancel', '1') === false) return ['ok' => false, 'error' => 'could not cancel'];
         return ['ok' => true];
     }
+
+    private const UPLOADS = '/tmp/filesviewer/uploads';
 
     private static function opUpload(): array
     {
@@ -1952,52 +2280,21 @@ final class FilesViewerEndpoint
         $uid = (string)$m['uid'];
         if (!preg_match('/^[a-z0-9]{8,32}$/', $uid)) return ['ok' => false, 'error' => 'bad upload id'];
 
-        $dir = self::safePath((string)$m['dest'], 'dir');
-        if ($dir === null) return ['ok' => false, 'error' => 'destination not allowed'];
-
-        $leaf = self::safeName((string)$m['name']);
-        if ($leaf === null) return ['ok' => false, 'error' => 'invalid file name'];
+        $leaf = (string)$m['name'];
+        if (!self::plainName($leaf)) return ['ok' => false, 'error' => 'invalid file name'];
 
         $offset = (int)$m['offset'];
         $total  = (int)$m['total'];
         if ($offset < 0 || $total < 0) return ['ok' => false, 'error' => 'bad chunk'];
 
-        $sub = (string)($m['subpath'] ?? '');
-        if ($sub !== '') {
-            $segs = self::safeSubSegments($sub);
-            if ($segs === null) return ['ok' => false, 'error' => 'bad folder path'];
-            if ($offset === 0) {
-                $bs = @stat($dir);
-                $cur = $dir;
-                foreach ($segs as $sn) {
-                    $cur .= '/' . $sn;
-                    if (!is_dir($cur)) {
-                        @mkdir($cur);
-                        if (!is_dir($cur)) return ['ok' => false, 'error' => 'cannot create folder'];
-                        if ($bs !== false) { @chown($cur, $bs['uid']); @chgrp($cur, $bs['gid']); @chmod($cur, $bs['mode'] & 0777); }
-                    }
-                }
-                $tdir = $cur;
-            } else {
-                $tdir = $dir . '/' . implode('/', $segs);
-            }
-            $rb = realpath($dir); $rt = realpath($tdir);
-            if ($rb === false || $rt === false || strpos($rt . '/', $rb . '/') !== 0) {
-                return ['ok' => false, 'error' => 'destination not allowed'];
-            }
-            $dir = $tdir;
-        }
+        $dir = self::uploadDir((string)$m['dest'], (string)($m['subpath'] ?? ''), $offset === 0);
+        if ($dir === null) return ['ok' => false, 'error' => 'the folder cannot be opened or created'];
 
         $part = $dir . '/.fvupload-' . $uid . '.part';
+        $mark = self::UPLOADS . '/' . $uid;
+        @unlink($mark);
 
-        if ($offset === 0) {
-            foreach ((array)@glob($dir . '/.fvupload-*.part') as $old) {
-                $mt = @filemtime($old);
-                if ($mt !== false && $mt < time() - 86400 && @unlink($old)) {
-                    self::audit('upload_cleanup', ['path' => $old]);
-                }
-            }
-        }
+        if ($offset === 0) self::tidy($dir);
 
         clearstatcache(true, $part);
         $have = ($offset === 0) ? 0 : (int)@filesize($part);
@@ -2007,11 +2304,15 @@ final class FilesViewerEndpoint
 
         $fh = @fopen($part, $offset === 0 ? 'wb' : 'ab');
         if ($fh === false) return ['ok' => false, 'error' => 'cannot stage upload'];
-        $w = fwrite($fh, $bytes);
+        $w = @fwrite($fh, $bytes);
         fclose($fh);
-        if ($w === false) { @unlink($part); return ['ok' => false, 'error' => 'write failed']; }
+        clearstatcache(true, $part);
+        if ($w !== strlen($bytes) || @filesize($part) !== $newSize) { @unlink($part); return ['ok' => false, 'error' => 'write failed, the disk may be full']; }
 
-        if (!$m['last']) return ['ok' => true, 'received' => $newSize];
+        if (!$m['last']) {
+            if (is_dir(self::UPLOADS) || @mkdir(self::UPLOADS, 0700, true)) @file_put_contents($mark, $part);
+            return ['ok' => true, 'received' => $newSize];
+        }
 
         if ($newSize !== $total) { @unlink($part); return ['ok' => false, 'error' => 'size mismatch']; }
 
@@ -2021,13 +2322,26 @@ final class FilesViewerEndpoint
             if ($conflict === 'skip')   { @unlink($part); return ['ok' => true, 'name' => $leaf, 'skipped' => true]; }
             if ($conflict === 'rename') { $target = self::freeNamePath($dir, $leaf); }
         }
-        if (!@rename($part, $target)) {
-            if (!@copy($part, $target)) { @unlink($part); return ['ok' => false, 'error' => 'could not save file']; }
-            @unlink($part);
-        }
+        if (!@rename($part, $target)) { @unlink($part); return ['ok' => false, 'error' => 'could not save file']; }
         self::inheritParent($target, $dir, false);
         self::audit('upload', ['path' => $target, 'bytes' => $total]);
         return ['ok' => true, 'name' => basename($target), 'done' => true];
+    }
+
+    private static function uploadDir(string $dest, string $sub, bool $make): ?string
+    {
+        $base = self::safePath($dest, 'dir');
+        $segs = self::safeSubSegments($sub);
+        if ($base === null || $segs === null) return null;
+
+        $dir = $base;
+        foreach ($segs as $sn) {
+            $dir .= '/' . $sn;
+            if ($make && !is_dir($dir) && @mkdir($dir)) self::inheritDir($dir, @stat($base));
+            $real = realpath($dir);
+            if ($real === false || !is_dir($real) || strpos($real . '/', $base . '/') !== 0) return null;
+        }
+        return $dir;
     }
 
     public static function safeSubSegments(string $sub): ?array
@@ -2035,10 +2349,8 @@ final class FilesViewerEndpoint
         $out = [];
         foreach (preg_split('#[\\\\/]+#', $sub) as $seg) {
             if ($seg === '' || $seg === '.') continue;
-            if ($seg === '..') return null;
-            $sn = self::safeName($seg);
-            if ($sn === null) return null;
-            $out[] = $sn;
+            if (!self::plainName($seg)) return null;
+            $out[] = $seg;
         }
         return $out;
     }
@@ -2057,11 +2369,25 @@ final class FilesViewerEndpoint
 
     private static function opUploadCancel(): array
     {
-        $uid = (string)($_POST['uid'] ?? $_GET['uid'] ?? '');
-        $dir = self::safePath((string)($_POST['dest'] ?? $_GET['dest'] ?? ''), 'dir');
-        if ($dir === null || !preg_match('/^[a-z0-9]{8,32}$/', $uid)) return ['ok' => false, 'error' => 'bad request'];
-        @unlink($dir . '/.fvupload-' . $uid . '.part');
+        $uid = (string)($_POST['uid'] ?? '');
+        $dir = self::uploadDir((string)($_POST['dest'] ?? ''), (string)($_POST['subpath'] ?? ''), false);
+        if ($dir === null || !preg_match('/^[a-z0-9]{8,32}$/D', $uid)) return ['ok' => false, 'error' => 'bad request'];
+        $part = $dir . '/.fvupload-' . $uid . '.part';
+        if (!is_file($part)) usleep(400000);
+        clearstatcache(true, $part);
+        if (is_file($part) && !@unlink($part)) return ['ok' => false, 'error' => 'could not remove what had arrived'];
+        @unlink(self::UPLOADS . '/' . $uid);
         return ['ok' => true];
+    }
+
+    public static function sweepUploads(): void
+    {
+        foreach (@glob(self::UPLOADS . '/*') ?: [] as $mark) {
+            if ((int)@filemtime($mark) > time() - 900) continue;
+            $part = (string)@file_get_contents($mark);
+            if (preg_match('#^/mnt/.+/\.fvupload-[a-z0-9]{8,32}\.part$#sD', $part) && is_file($part) && @unlink($part)) self::audit('cleanup', ['path' => $part]);
+            @unlink($mark);
+        }
     }
 
     public function run(): void
@@ -2121,8 +2447,9 @@ final class FilesViewerEndpoint
             case 'recycle_purge':   self::respond(self::recyclePurge());   return;
             case 'space_start':     self::respond(self::opSpaceStart());   return;
             case 'save':   self::respond(self::opSave());   return;
-            case 'chmod':  self::respond(self::opChmod());  return;
-            case 'chown':  self::respond(self::opChown());  return;
+            case 'chmod':
+            case 'chown':
+            case 'newperms': self::respond(self::opPerms($action)); return;
             case 'copy':   self::respond(self::opCopyMove('copy')); return;
             case 'move':   self::respond(self::opCopyMove('move')); return;
             case 'job_cancel': self::respond(self::opJobCancel()); return;
@@ -2133,7 +2460,6 @@ final class FilesViewerEndpoint
             case 'compress':      self::respond(self::opCompress());    return;
             case 'zip_info':      self::respond(self::zipInfo());       return;
             case 'search_start':  self::respond(self::opSearchStart()); return;
-            case 'newperms':      self::respond(self::opNewPerms());    return;
             case 'checksum_start': self::respond(self::opChecksumStart()); return;
 
             default:

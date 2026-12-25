@@ -8,21 +8,18 @@ Title="Files Viewer"
 <?php
 /* ============================================================================
    FILES VIEWER
-   Copyright (C) 2026 Lazaros Chalkidis
+   Copyright (C) 2026-27 Lazaros Chalkidis
    License: GPLv3
    ========================================================================= */
 
 require_once '/usr/local/emhttp/plugins/dynamix/include/Helpers.php';
 require_once '/usr/local/emhttp/plugins/filesviewer/include/filesviewer_api.php';
+require_once '/usr/local/emhttp/plugins/filesviewer/include/filesviewer_i18n.php';
 
 $cfg = @parse_plugin_cfg('filesviewer', true) ?: [];
-if (function_exists('parse_plugin')) parse_plugin('filesviewer');
+$fv_lang = fv_i18n_init($locale ?? ($_SESSION['locale'] ?? ''));
 
-$dynamix_cfg  = @parse_ini_file('/boot/config/plugins/dynamix/dynamix.cfg', true);
-$unraid_theme = $dynamix_cfg['display']['theme'] ?? '';
-if (($cfg['FV_PALETTE'] ?? '') === 'dark')  $unraid_theme = 'black';
-if (($cfg['FV_PALETTE'] ?? '') === 'light') $unraid_theme = 'white';
-$fv_theme   = in_array($unraid_theme, ['black','white','azure','gray'], true) ? $unraid_theme : 'black';
+$fv_theme   = FilesViewerEndpoint::theme((string)($cfg['FV_PALETTE'] ?? ''));
 $fv_light   = in_array($fv_theme, ['white','azure'], true);
 $themeClass = ' fv-theme-' . $fv_theme;
 $lightClass = $fv_light ? ' fv-light' : '';
@@ -34,8 +31,6 @@ $monoClass = $fvCfg['btn_colors'] ? '' : ' fv-btn-plain';
 $asset_v = trim((string)@file_get_contents('/usr/local/emhttp/plugins/filesviewer/VERSION'));
 if ($asset_v === '') $asset_v = (string)@filemtime(__FILE__);
 $asset_v = '?v=' . rawurlencode($asset_v);
-
-$fv_lang = substr((string)($locale ?? ($_SESSION['locale'] ?? '')), 0, 2);
 
 $tool_config = [
     'lang'       => $fv_lang,
@@ -61,8 +56,9 @@ $tool_config_json = json_encode($tool_config, JSON_UNESCAPED_SLASHES | JSON_HEX_
 
 <link rel="stylesheet" type="text/css" href="/plugins/filesviewer/css/tool.css<?= $asset_v ?>">
 <script>window.filesviewerToolConfig = <?= $tool_config_json ?>;</script>
+<?= fv_i18n_script($asset_v) ?>
 
-<div class="fv-wrapper<?= $themeClass . $lightClass . $monoClass ?>"<?= $fv_lang !== '' ? ' lang="' . htmlspecialchars($fv_lang, ENT_QUOTES) . '"' : '' ?>>
+<div class="fv-wrapper<?= $themeClass . $lightClass . $monoClass ?>"<?= $fv_lang !== '' ? ' lang="' . $fv_lang . '"' : '' ?>>
 
   <div class="fv-panel">
 
@@ -72,43 +68,43 @@ $tool_config_json = json_encode($tool_config, JSON_UNESCAPED_SLASHES | JSON_HEX_
         <div>
           <h2 class="fv-header__title">Files Viewer</h2>
           <span class="fv-header__sub">
-            <span id="fv-browser-title"><?=_('Contents')?></span>
+            <span id="fv-browser-title"><?=fv_e('Contents')?></span>
             <span class="fv-browser__count" id="fv-browser-count"></span>
           </span>
         </div>
       </div>
       <div class="fv-header__right">
         <div class="fv-header__icons">
-          <a href="#" id="fv-op-side" title="<?=_('Show the folder list')?>" aria-label="<?=_('Show the folder list')?>" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></a>
-          <a href="#" id="fv-mode" title="<?=_('Preview only - click to allow editing')?>" aria-label="<?=_('Toggle editing')?>"><i class="fa fa-fw fa-eye" aria-hidden="true"></i></a>
-          <a href="/Settings/FilesViewerSettings" title="<?=_('Settings')?>" aria-label="<?=_('Settings')?>"><i class="fa fa-fw fa-cog" aria-hidden="true"></i></a>
+          <a href="#" id="fv-op-side" title="<?=fv_e('Show the folder list')?>" aria-label="<?=fv_e('Show the folder list')?>" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></a>
+          <a href="#" id="fv-mode" title="<?=fv_e('Preview only - click to allow editing')?>" aria-label="<?=fv_e('Toggle editing')?>"><i class="fa fa-fw fa-eye" aria-hidden="true"></i></a>
+          <a href="/Settings/FilesViewerSettings" title="<?=fv_e('Settings')?>" aria-label="<?=fv_e('Settings')?>"><i class="fa fa-fw fa-cog" aria-hidden="true"></i></a>
         </div>
       </div>
     </div>
 
     <div class="fv-pathbar">
-      <div class="fv-fileops" role="group" aria-label="<?=_('File actions')?>">
-        <button type="button" class="fv-opbtn fv-opbtn--create"   id="fv-op-create"   title="<?=_('Create')?>"><i class="fa fa-plus" aria-hidden="true"></i><span><?=_('Create')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--rename"   id="fv-op-rename"   title="<?=_('Rename')?>"><i class="fa fa-pencil" aria-hidden="true"></i><span><?=_('Rename')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--edit"     id="fv-op-edit"     title="<?=_('Edit')?>"><i class="fa fa-pencil-square-o" aria-hidden="true"></i><span><?=_('Edit')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--move"     id="fv-op-move"     title="<?=_('Move')?>"><i class="fa fa-arrows" aria-hidden="true"></i><span><?=_('Move')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--copy"     id="fv-op-copy"     title="<?=_('Copy')?>"><i class="fa fa-clone" aria-hidden="true"></i><span><?=_('Copy')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--owner"    id="fv-op-owner"    title="<?=_('Change owner')?>"><i class="fa fa-user-o" aria-hidden="true"></i><span><?=_('Owner')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--perm"     id="fv-op-perm"     title="<?=_('Change permissions')?>"><i class="fa fa-lock" aria-hidden="true"></i><span><?=_('Permission')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--upload"   id="fv-op-upload"   title="<?=_('Upload')?>"><i class="fa fa-upload" aria-hidden="true"></i><span><?=_('Upload')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--download" id="fv-op-download" title="<?=_('Download')?>" disabled><i class="fa fa-download" aria-hidden="true"></i><span><?=_('Download')?></span></button>
-        <button type="button" class="fv-opbtn fv-opbtn--compress" id="fv-op-compress" title="<?=_('Compress')?>"><i class="fa fa-file-archive-o" aria-hidden="true"></i><span><?=_('Compress')?></span></button>
+      <div class="fv-fileops<?= $fvCfg['btn_labels'] ? '' : ' fv-bar--icons' ?>" role="group" aria-label="<?=fv_e('File actions')?>">
+        <button type="button" class="fv-opbtn fv-opbtn--create"   id="fv-op-create"   title="<?=fv_e('Create')?>"><i class="fa fa-plus" aria-hidden="true"></i><span><?=fv_e('Create')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--rename"   id="fv-op-rename"   title="<?=fv_e('Rename')?>"><i class="fa fa-pencil" aria-hidden="true"></i><span><?=fv_e('Rename')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--edit"     id="fv-op-edit"     title="<?=fv_e('Edit')?>"><i class="fa fa-pencil-square-o" aria-hidden="true"></i><span><?=fv_e('Edit')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--move"     id="fv-op-move"     title="<?=fv_e('Move')?>"><i class="fa fa-arrows" aria-hidden="true"></i><span><?=fv_e('Move')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--copy"     id="fv-op-copy"     title="<?=fv_e('Copy')?>"><i class="fa fa-clone" aria-hidden="true"></i><span><?=fv_e('Copy')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--owner"    id="fv-op-owner"    title="<?=fv_e('Change owner')?>"><i class="fa fa-user-o" aria-hidden="true"></i><span><?=fv_e('Owner')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--perm"     id="fv-op-perm"     title="<?=fv_e('Change permissions')?>"><i class="fa fa-lock" aria-hidden="true"></i><span><?=fv_e('Permission')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--upload"   id="fv-op-upload"   title="<?=fv_e('Upload')?>"><i class="fa fa-upload" aria-hidden="true"></i><span><?=fv_e('Upload')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--download" id="fv-op-download" title="<?=fv_e('Download')?>" disabled><i class="fa fa-download" aria-hidden="true"></i><span><?=fv_e('Download')?></span></button>
+        <button type="button" class="fv-opbtn fv-opbtn--compress" id="fv-op-compress" title="<?=fv_e('Compress')?>"><i class="fa fa-file-archive-o" aria-hidden="true"></i><span><?=fv_e('Compress')?></span></button>
 <?php if ($fvCfg['space']): ?>
-        <button type="button" class="fv-opbtn" id="fv-op-space" title="<?=_('Analyse folder space')?>" disabled><i class="fa fa-pie-chart" aria-hidden="true"></i><span><?=_('Space')?></span></button>
+        <button type="button" class="fv-opbtn" id="fv-op-space" title="<?=fv_e('Analyse folder space')?>" disabled><i class="fa fa-pie-chart" aria-hidden="true"></i><span><?=fv_e('Space')?></span></button>
 <?php endif; ?>
-        <button type="button" class="fv-opbtn" id="fv-op-search" title="<?=_('Search below this folder')?>" disabled><i class="fa fa-search" aria-hidden="true"></i><span><?=_('Search')?></span></button>
+        <button type="button" class="fv-opbtn" id="fv-op-search" title="<?=fv_e('Search below this folder')?>" disabled><i class="fa fa-search" aria-hidden="true"></i><span><?=fv_e('Search')?></span></button>
         <div class="fv-fav-wrap">
-          <button type="button" class="fv-opbtn" id="fv-op-fav" title="<?=_('Favourites')?>" aria-haspopup="true" aria-expanded="false"><i class="fa fa-star-o" aria-hidden="true"></i><span><?=_('Favourites')?></span><i class="fa fa-caret-down fv-fav-caret" aria-hidden="true"></i></button>
+          <button type="button" class="fv-opbtn" id="fv-op-fav" title="<?=fv_e('Favourites')?>" aria-haspopup="true" aria-expanded="false"><i class="fa fa-star-o" aria-hidden="true"></i><span><?=fv_e('Favourites')?></span><i class="fa fa-caret-down fv-fav-caret" aria-hidden="true"></i></button>
           <div class="fv-fav-menu" id="fv-fav-menu" role="menu" hidden></div>
         </div>
         <div class="fv-fileops__end">
-          <button type="button" class="fv-opbtn fv-opbtn--danger"   id="fv-op-delete"   title="<?=_('Delete')?>"><i class="fa fa-trash-o" aria-hidden="true"></i><span><?=_('Delete')?></span></button>
-          <button type="button" class="fv-opbtn fv-opbtn--recycle"  id="fv-op-recycle"  title="<?=_('Recycle Bin')?>"><i class="fa fa-recycle" aria-hidden="true"></i><span><?=_('Recycle Bin')?></span></button>
+          <button type="button" class="fv-opbtn fv-opbtn--danger"   id="fv-op-delete"   title="<?=fv_e('Delete')?>"><i class="fa fa-trash-o" aria-hidden="true"></i><span><?=fv_e('Delete')?></span></button>
+          <button type="button" class="fv-opbtn fv-opbtn--recycle"  id="fv-op-recycle"  title="<?=fv_e('Recycle Bin')?>"><i class="fa fa-recycle" aria-hidden="true"></i><span><?=fv_e('Recycle Bin')?></span></button>
         </div>
       </div>
     </div>
@@ -117,7 +113,7 @@ $tool_config_json = json_encode($tool_config, JSON_UNESCAPED_SLASHES | JSON_HEX_
 
       <div class="fv-browser">
         <div class="fv-filter">
-          <input type="text" id="fv-filter-input" class="fv-filter__input" placeholder="<?=_('Filter this folder')?>" spellcheck="false" autocomplete="off">
+          <input type="text" id="fv-filter-input" class="fv-filter__input" placeholder="<?=fv_e('Filter this folder')?>" spellcheck="false" autocomplete="off">
         </div>
         <div class="fv-list" id="fv-list" role="list"></div>
       </div>
@@ -125,25 +121,25 @@ $tool_config_json = json_encode($tool_config, JSON_UNESCAPED_SLASHES | JSON_HEX_
       <div class="fv-preview">
         <div class="fv-preview__head">
           <div class="fv-filter fv-filter--inline">
-            <input type="text" id="fv-filter-wide" class="fv-filter__input" placeholder="<?=_('Filter this folder')?>" spellcheck="false" autocomplete="off">
+            <input type="text" id="fv-filter-wide" class="fv-filter__input" placeholder="<?=fv_e('Filter this folder')?>" spellcheck="false" autocomplete="off">
           </div>
-          <nav class="fv-crumbs" id="fv-pv-crumbs" aria-label="<?=_('Path')?>"></nav>
+          <nav class="fv-crumbs" id="fv-pv-crumbs" aria-label="<?=fv_e('Path')?>"></nav>
           <div class="fv-preview__tools" id="fv-pv-tools"></div>
           <div class="fv-pv-actions" id="fv-pv-actions">
-            <button type="button" class="fv-opbtn" id="fv-op-path" title="<?=_('Copy the path to the clipboard')?>" disabled><i class="fa fa-clipboard" aria-hidden="true"></i><span><?=_('Copy path')?></span></button>
-            <button type="button" class="fv-opbtn" id="fv-op-locate" title="<?=_('Which disk holds this')?>" disabled><i class="fa fa-hdd-o" aria-hidden="true"></i><span><?=_('Which disk')?></span></button>
-            <button type="button" class="fv-opbtn" id="fv-op-hash" title="<?=_('Checksum of the open or ticked file')?>" disabled><i class="fa fa-hashtag" aria-hidden="true"></i><span><?=_('Checksum')?></span></button>
-            <button type="button" class="fv-opbtn" id="fv-op-wrap" title="<?=_('Toggle line wrapping')?>" disabled><i class="fa fa-align-left" aria-hidden="true"></i><span><?=_('Wrap')?></span></button>
-            <button type="button" class="fv-opbtn" id="fv-op-openraw" title="<?=_('Open the file in a new tab')?>" disabled><i class="fa fa-external-link" aria-hidden="true"></i><span><?=_('Open raw')?></span></button>
-            <button type="button" class="fv-star" id="fv-pv-star" title="<?=_('Add to favourites')?>" aria-label="<?=_('Add to favourites')?>" aria-pressed="false"><svg viewBox="2.7 2.7 18.6 17.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.85-4.2 4.1 1 5.75L12 16.9l-5.2 2.7 1-5.75-4.2-4.1 5.8-.85z"/></svg></button>
-            <button type="button" class="fv-pv-close" id="fv-pv-close" title="<?=_('Close preview')?>" aria-label="<?=_('Close preview')?>"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+            <button type="button" class="fv-opbtn" id="fv-op-path" title="<?=fv_e('Copy the path to the clipboard')?>" disabled><i class="fa fa-clipboard" aria-hidden="true"></i><span><?=fv_e('Copy path')?></span></button>
+            <button type="button" class="fv-opbtn" id="fv-op-locate" title="<?=fv_e('Which disk holds this')?>" disabled><i class="fa fa-hdd-o" aria-hidden="true"></i><span><?=fv_e('Which disk')?></span></button>
+            <button type="button" class="fv-opbtn" id="fv-op-hash" title="<?=fv_e('Checksum of the open or ticked file')?>" disabled><i class="fa fa-hashtag" aria-hidden="true"></i><span><?=fv_e('Checksum')?></span></button>
+            <button type="button" class="fv-opbtn" id="fv-op-wrap" title="<?=fv_e('Toggle line wrapping')?>" disabled><i class="fa fa-align-left" aria-hidden="true"></i><span><?=fv_e('Wrap')?></span></button>
+            <button type="button" class="fv-opbtn" id="fv-op-openraw" title="<?=fv_e('Open the file in a new tab')?>" disabled><i class="fa fa-external-link" aria-hidden="true"></i><span><?=fv_e('Open raw')?></span></button>
+            <button type="button" class="fv-star" id="fv-pv-star" title="<?=fv_e('Add to favourites')?>" aria-label="<?=fv_e('Add to favourites')?>" aria-pressed="false"><svg viewBox="2.7 2.7 18.6 17.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.85-4.2 4.1 1 5.75L12 16.9l-5.2 2.7 1-5.75-4.2-4.1 5.8-.85z"/></svg></button>
+            <button type="button" class="fv-pv-close" id="fv-pv-close" title="<?=fv_e('Close preview')?>" aria-label="<?=fv_e('Close preview')?>"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
           </div>
         </div>
         <div class="fv-preview__bodywrap">
           <div class="fv-preview__body" id="fv-pv-body">
             <div class="fv-empty">
               <div class="fv-empty__icon"><i class="fa fa-folder-open-o" aria-hidden="true"></i></div>
-              <p><?=_('Select a file to see its details.')?></p>
+              <p><?=fv_e('Select a file to see its details.')?></p>
             </div>
           </div>
         </div>
@@ -196,24 +192,29 @@ $tool_config_json = json_encode($tool_config, JSON_UNESCAPED_SLASHES | JSON_HEX_
         }
     }
 
-    var _opsKey = '';
+    var ops = document.querySelector('.fv-fileops'), head = document.querySelector('.fv-preview__head');
+    var iconsOnly = ops.classList.contains('fv-bar--icons'), _opsKey = '';
+    function fitLabels(bar) {
+        bar.classList.remove('fv-bar--icons');
+        var kids = [].filter.call(bar.children, function (k) { return k.offsetWidth; });
+        if (!kids.length) return;
+        var first = kids[0].getBoundingClientRect(), last = kids[kids.length - 1].getBoundingClientRect();
+        bar.classList.toggle('fv-bar--icons', last.top >= first.bottom);
+    }
     function fitToolbar(force) {
-        var ops = document.querySelector('.fv-fileops');
-        if (!ops || !ops.firstElementChild) return;
+        if (iconsOnly) return;
         var key = ops.clientWidth + 'x' + ops.clientHeight;
         if (!force && key === _opsKey) return;
-        ops.classList.remove('fv-fileops--icons');
-        var first = ops.firstElementChild.getBoundingClientRect();
-        var last  = ops.lastElementChild.getBoundingClientRect();
-        ops.classList.toggle('fv-fileops--icons', last.top > first.top + 2);
+        fitLabels(ops);
         _opsKey = ops.clientWidth + 'x' + ops.clientHeight;
     }
 
-    function apply() { unlockAncestors(); fitToolbar(true); fitHeight(); }
+    function apply() { unlockAncestors(); fitToolbar(true); fitLabels(head); fitHeight(); }
 
     if (window.ResizeObserver) {
-        var ops = document.querySelector('.fv-fileops');
-        if (ops) new ResizeObserver(function () { fitToolbar(false); fitHeight(); }).observe(ops);
+        new ResizeObserver(function () { fitToolbar(false); fitHeight(); }).observe(ops);
+        var watch = new ResizeObserver(function () { fitLabels(head); });
+        [head, document.getElementById('fv-pv-tools'), document.getElementById('fv-pv-close')].forEach(function (el) { watch.observe(el); });
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply);

@@ -1,6 +1,6 @@
 /* ============================================================================
    FILES VIEWER
-   Copyright (C) 2026 Lazaros Chalkidis
+   Copyright (C) 2026-27 Lazaros Chalkidis
    License: GPLv3
    ========================================================================= */
 
@@ -20,11 +20,7 @@
     var _permsFmt = (_cfg.permsFormat === 'symbolic') ? 'symbolic' : 'octal';
     var _roots    = _cfg.roots || [];
 
-    var T = (typeof window._ === 'function') ? window._ : function (t) { return t; };
-    function tf(t) {
-        var a = arguments, i = 0;
-        return T(t).replace(/%s/g, function () { i++; return i < a.length ? String(a[i]) : ''; });
-    }
+    var T = FVI18n.t, E = FVI18n.e, H = FVI18n.h;
 
     function csrfToken() { return _cfg.csrfToken || window.csrf_token || ''; }
 
@@ -109,17 +105,31 @@
         });
     }
 
-    function fetchJson(action, extra) {
+    function getApi(action, extra) {
         return fetch(apiUrl(action, extra), {
             headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRF-TOKEN': csrfToken() },
             credentials: 'same-origin'
-        }).then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.json();
         });
     }
 
-    function postJson(action, params) {
+    function serverText(d) {
+        if (d && d.error) d.error = T(d.error, d.args);
+        if (d && d.message) d.message = T(d.message);
+        if (d && d.failed) d.failed = d.failed.map(function (line) {
+            var i = line.lastIndexOf(' - ') + 3;
+            return i < 3 ? line : line.slice(0, i) + T(line.slice(i));
+        });
+        return d;
+    }
+
+    function fetchJson(action, extra) {
+        return getApi(action, extra).then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        }).then(serverText);
+    }
+
+    function postJson(action, params, keepalive) {
         var body = 'csrf_token=' + encodeURIComponent(csrfToken());
         for (var k in params) {
             if (Object.prototype.hasOwnProperty.call(params, k)) {
@@ -134,10 +144,37 @@
                 'X-CSRF-TOKEN': csrfToken()
             },
             credentials: 'same-origin',
+            keepalive: !!keepalive,
             body: body
         }).then(function (r) {
-            return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
+            return r.json().then(serverText, function () { return { ok: false, error: 'HTTP ' + r.status }; });
+        }, function () {
+            return { ok: false, error: T('network error') };
         });
+    }
+
+    function pollJob(id, onState) {
+        var wait = 100, misses = 0, timer = null, off = false;
+        function ask() {
+            getApi('job_status', 'id=' + encodeURIComponent(id)).then(function (r) {
+                if (r.status >= 500) throw new Error('HTTP ' + r.status);
+                return r.json();
+            }).then(function (d) {
+                misses = 0;
+                wait = Math.min(1000, wait * 2);
+                return serverText((d && d.ok && d.status) || { state: 'error', message: (d && d.error) || T('job lost') });
+            }, function () {
+                wait = 3000;
+                return ++misses > 40 ? { state: 'error', message: T('no answer from the server') } : { state: 'waiting' };
+            }).then(function (st) {
+                if (off) return;
+                off = st.state === 'done' || st.state === 'cancelled' || st.state === 'error';
+                if (!off) timer = setTimeout(ask, wait);
+                onState(st, off);
+            });
+        }
+        ask();
+        return function () { off = true; clearTimeout(timer); };
     }
 
     function esc(s) {
@@ -186,12 +223,12 @@
     function promptZip(paths) {
         var def = paths.length === 1 ? baseName(paths[0]) : (baseName(_currentPath || '') || 'files');
         var inner =
-            '<label class="fv-field"><span>' + T('Archive name') + '</span>' +
+            '<label class="fv-field"><span>' + E('Archive name') + '</span>' +
               '<div class="fv-namext"><input type="text" class="fv-input" id="fv-zp-name" autocomplete="off" spellcheck="false" value="' + esc(def) + '">' +
               '<span class="fv-namext__ext">.zip</span></div></label>' +
             '<p class="fv-confirm" id="fv-zp-info" style="color:var(--fv-text-dim)">' +
-              (paths.length === 1 ? T('1 item') : tf('%s items', paths.length)) + ' \u00b7 ' + T('measuring') + '\u2026</p>' +
-            '<p class="fv-confirm" style="color:var(--fv-text-dim)">' + T('The zip is built while it downloads, so the browser cannot show a total size. Links are left out.') + '</p>' +
+              (paths.length === 1 ? E('1 item') : E('{count} items', { count: paths.length })) + ' \u00b7 ' + E('measuring') + '\u2026</p>' +
+            '<p class="fv-confirm" style="color:var(--fv-text-dim)">' + E('The zip is built while it downloads, so the browser cannot show a total size. Links are left out.') + '</p>' +
             '<div class="fv-modal__err" style="display:none"></div>';
         var ov = modalOpen(T('Download as zip'), inner, T('Download'), 'fv-btn--primary', function (ov) {
             var name = ov.querySelector('#fv-zp-name').value.trim();
@@ -204,9 +241,9 @@
             var info = ov.querySelector('#fv-zp-info');
             if (!info) return;
             if (!d || !d.ok) { modalError(ov, (d && d.error) || T('Could not read the items.')); modalBusy(ov, true); return; }
-            info.textContent = (paths.length === 1 ? T('1 item') : tf('%s items', paths.length)) + ' \u00b7 ' +
-                (d.files === 1 ? T('1 file') : tf('%s files', d.files)) + ', ' +
-                (d.capped ? tf('more than %s', formatBytes(d.bytes)) : formatBytes(d.bytes));
+            info.textContent = (paths.length === 1 ? T('1 item') : T('{count} items', { count: paths.length })) + ' \u00b7 ' +
+                (d.files === 1 ? T('1 file') : T('{count} files', { count: d.files })) + ', ' +
+                (d.capped ? T('more than {size}', { size: formatBytes(d.bytes) }) : formatBytes(d.bytes));
         }).catch(function () {});
     }
     function postDownload(paths, name) {
@@ -255,11 +292,11 @@
         };
         var inner, okLabel;
         if (isUserPath(p)) {
-            inner = '<p class="fv-confirm">' + tf('%s sits under /mnt/user, which merges every disk and pool. Look for the same path on each of them?', '<b>' + esc(name) + '</b>') + '</p>' +
-                    '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + T('A disk that is asleep may wake up.') + '</p>';
+            inner = '<p class="fv-confirm">' + H('{name} sits under /mnt/user, which merges every disk and pool. Look for the same path on each of them?', { name: '<b>' + esc(name) + '</b>' }) + '</p>' +
+                    '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + E('A disk that is asleep may wake up.') + '</p>';
             okLabel = T('Look');
         } else {
-            inner = '<p class="fv-confirm">' + T('Looking') + '\u2026</p>';
+            inner = '<p class="fv-confirm">' + E('Looking') + '\u2026</p>';
             okLabel = T('Close');
         }
         var ov = modalOpen(T('Which disk'), inner + '<div class="fv-modal__err" style="display:none"></div>', okLabel, 'fv-btn--primary', function (ov) {
@@ -276,7 +313,7 @@
         if (r.fs) bits.push(esc(r.fs));
         if (r.temp !== null && r.temp !== undefined) bits.push(r.temp + '\u00b0C');
         var h = '<div class="fv-loc__head"><span class="fv-loc__disk">' + esc(r.disk) + '</span>' +
-                (r.pool ? '<span class="fv-loc__tag">' + T('pool') + '</span>' : '') +
+                (r.pool ? '<span class="fv-loc__tag">' + E('pool') + '</span>' : '') +
                 (r.device ? '<span class="fv-loc__dev">' + esc(r.device) + '</span>' : '') + '</div>' +
                 (bits.length ? '<div class="fv-loc__id">' + bits.join(' \u00b7 ') + '</div>' : '');
         for (var i = 0; i < (r.members || []).length; i++) {
@@ -291,24 +328,24 @@
         var rows = d.locations || [], html;
         var what = '<b>' + esc(d.name) + '</b>';
         if (!rows.length) {
-            html = '<p class="fv-confirm">' + tf('%s was not found on any of the %s disks and pools. It may have just been removed.', what, d.checked) + '</p>';
+            html = '<p class="fv-confirm">' + H('{name} was not found on any of the {count} disks and pools. It may have just been removed.', { name: what, count: d.checked }) + '</p>';
         } else {
             html = '<p class="fv-confirm">' + (rows.length === 1
-                ? tf('%s is on %s.', what, '<b>' + esc(rows[0].disk) + '</b>')
-                : tf('%s is on %s of the %s disks and pools.', what, rows.length, d.checked)) + '</p>';
+                ? H('{name} is on {disk}.', { name: what, disk: '<b>' + esc(rows[0].disk) + '</b>' })
+                : H('{name} is on {count} of the {total} disks and pools.', { name: what, count: rows.length, total: d.checked })) + '</p>';
             html += '<div class="fv-loc">';
             for (var i = 0; i < rows.length; i++) {
                 var r = rows[i], go = (d.mode === 'user');
                 html += '<div class="fv-loc__row' + (go ? ' fv-loc__row--go' : '') + '" data-path="' + esc(r.path) + '" data-dir="' + (r.is_dir ? '1' : '0') + '" title="' + esc(r.path) + '">' +
                           '<div class="fv-loc__card">' + diskCardHtml(r) + '</div>' +
-                          '<div class="fv-loc__meta"><span class="fv-loc__size">' + (r.is_dir ? T('folder') : (r.link ? T('link') : formatBytes(r.size))) + '</span>' +
+                          '<div class="fv-loc__meta"><span class="fv-loc__size">' + (r.is_dir ? E('folder') : (r.link ? E('link') : formatBytes(r.size))) + '</span>' +
                           '<span class="fv-loc__date">' + (r.mtime ? fmtDate(r.mtime) : '') + '</span>' +
-                          (go ? '<span class="fv-loc__go">' + T('Open') + ' \u203a</span>' : '') + '</div>' +
+                          (go ? '<span class="fv-loc__go">' + E('Open') + ' \u203a</span>' : '') + '</div>' +
                         '</div>';
             }
             html += '</div>';
             if (!d.is_dir && rows.length > 1) {
-                html += '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + T('The same file sits on more than one disk. /mnt/user shows only one of them, the others are stale copies taking space.') + '</p>';
+                html += '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + E('The same file sits on more than one disk. /mnt/user shows only one of them, the others are stale copies taking space.') + '</p>';
             }
         }
         var b = ov.querySelector('.fv-modal__body');
@@ -349,14 +386,16 @@
             if (_pathFlash) clearTimeout(_pathFlash);
             _pathBtn.classList.add('active');
             if (span) span.textContent = T('Copied');
+            if (_pathBtn.closest('.fv-bar--icons')) tipShow(_pathBtn, true);
             _pathFlash = setTimeout(function () {
                 _pathBtn.classList.remove('active');
+                if (_tipBtn === _pathBtn) tipHide();
                 if (span) span.textContent = T('Copy path');
                 _pathFlash = null;
             }, 1200);
         }, function () {
             var ov = modalOpen(T('Copy path'),
-                '<label class="fv-field"><span>' + T('The browser did not allow the copy. Select the path and press Ctrl+C.') + '</span>' +
+                '<label class="fv-field"><span>' + E('The browser did not allow the copy. Select the path and press Ctrl+C.') + '</span>' +
                 '<input type="text" class="fv-input" id="fv-cp-path" readonly value="' + esc(p) + '"></label>',
                 T('Close'), 'fv-btn--primary', function () { modalClose(); }, true);
             var inp = ov.querySelector('#fv-cp-path'); inp.focus(); inp.select();
@@ -377,21 +416,20 @@
         var inner =
             '<p class="fv-confirm" style="margin-bottom:.6rem"><b>' + esc(name) + '</b> \u00b7 ' + formatBytes(size) + '</p>' +
             '<div class="fv-namext"><select class="fv-input" id="fv-hash-algo">' + opts + '</select>' +
-              '<button type="button" class="fv-btn fv-btn--primary" id="fv-hash-go">' + T('Compute') + '</button></div>' +
+              '<button type="button" class="fv-btn fv-btn--primary" id="fv-hash-go">' + E('Compute') + '</button></div>' +
             '<div class="fv-prog" id="fv-hash-prog" style="display:none"><div class="fv-prog-bar"><div class="fv-prog-fill" id="fv-hash-fill"></div></div>' +
               '<div class="fv-prog-row"><span id="fv-hash-pct">0%</span><span id="fv-hash-eta"></span></div></div>' +
             '<label class="fv-field" id="fv-hash-out" style="display:none"><span id="fv-hash-label"></span>' +
-              '<div class="fv-namext"><input type="text" class="fv-input fv-mono" id="fv-hash-val" readonly><button type="button" class="fv-btn" id="fv-hash-copy">' + T('Copy') + '</button></div></label>' +
-            '<label class="fv-field" id="fv-hash-cmp" style="display:none"><span>' + T('Paste a checksum to compare') + '</span>' +
+              '<div class="fv-namext"><input type="text" class="fv-input fv-mono" id="fv-hash-val" readonly><button type="button" class="fv-btn" id="fv-hash-copy">' + E('Copy') + '</button></div></label>' +
+            '<label class="fv-field" id="fv-hash-cmp" style="display:none"><span>' + E('Paste a checksum to compare') + '</span>' +
               '<input type="text" class="fv-input fv-mono" id="fv-hash-exp" autocomplete="off" spellcheck="false"></label>' +
             '<div class="fv-sp-line" id="fv-hash-res"></div>' +
             '<div class="fv-modal__err" style="display:none"></div>';
-        var jobId = '', timer = null, t0 = 0;
+        var jobId = '', stop = null, t0 = 0;
         var ov = modalOpen(T('Checksum'), inner, T('Close'), 'fv-btn--primary', function () { modalClose(); }, true);
         ov.classList.add('fv-modal--wide');
-        _modalOnClose = function () { if (timer) clearInterval(timer); if (jobId) postJson('job_cancel', { id: jobId }); };
+        _modalOnClose = function () { if (stop) stop(); if (jobId) postJson('job_cancel', { id: jobId }); };
 
-        function stop() { if (timer) { clearInterval(timer); timer = null; } jobId = ''; }
         function compare() {
             var exp = (ov.querySelector('#fv-hash-exp').value.match(/[0-9a-fA-F]{32,128}/) || [''])[0].toLowerCase();
             var got = ov.querySelector('#fv-hash-val').value;
@@ -409,16 +447,16 @@
             var el = (Date.now() - t0) / 1000, eta = '';
             if (bd > 0 && bt > bd && el > 1) {
                 var rem = Math.round((bt - bd) / (bd / el));
-                eta = rem > 90 ? tf('~%sm left', Math.round(rem / 60)) : tf('~%ss left', rem);
+                eta = rem > 90 ? T('~{minutes}m left', { minutes: Math.round(rem / 60) }) : T('~{seconds}s left', { seconds: rem });
             }
             ov.querySelector('#fv-hash-eta').textContent = eta;
         }
         function finish(st) {
-            stop();
+            jobId = '';
             ov.querySelector('#fv-hash-prog').style.display = 'none';
             var go = ov.querySelector('#fv-hash-go'); go.disabled = false; go.textContent = T('Compute');
             if (st.state === 'done' && st.hash) {
-                ov.querySelector('#fv-hash-label').textContent = (st.algo || '').toUpperCase() + (st.elapsed != null ? ' \u00b7 ' + tf('%ss', st.elapsed) : '');
+                ov.querySelector('#fv-hash-label').textContent = (st.algo || '').toUpperCase() + (st.elapsed != null ? ' \u00b7 ' + T('{seconds}s', { seconds: st.elapsed }) : '');
                 ov.querySelector('#fv-hash-val').value = st.hash;
                 ov.querySelector('#fv-hash-out').style.display = '';
                 ov.querySelector('#fv-hash-cmp').style.display = '';
@@ -428,15 +466,6 @@
             } else {
                 modalError(ov, (st.message || T('Something went wrong.')));
             }
-        }
-        function poll() {
-            fetchJson('job_status', 'id=' + encodeURIComponent(jobId)).then(function (d) {
-                if (!jobId) return;
-                if (!d || !d.ok) { finish({ state: 'error', message: (d && d.error) || T('job lost') }); return; }
-                var st = d.status || {};
-                if (st.state === 'done' || st.state === 'cancelled' || st.state === 'error') { finish(st); return; }
-                try { paint(st); } catch (e) {}
-            });
         }
         ov.querySelector('#fv-hash-go').addEventListener('click', function () {
             var go = this;
@@ -452,8 +481,7 @@
                 ov.querySelector('#fv-hash-pct').textContent = '0%';
                 ov.querySelector('#fv-hash-eta').textContent = '';
                 ov.querySelector('#fv-hash-prog').style.display = '';
-                timer = setInterval(poll, 500);
-                poll();
+                stop = pollJob(jobId, function (st, over) { if (over) finish(st); else if (st.state !== 'waiting') paint(st); });
             });
         });
         ov.querySelector('#fv-hash-copy').addEventListener('click', function () {
@@ -482,12 +510,12 @@
     function setFileTools(canWrap, canRaw, canEdit, editNote) {
         if (_wrapBtn) {
             _wrapBtn.disabled = !canWrap; _wrapBtn.classList.toggle('active', canWrap);
-            whyOff(_wrapBtn, T('Toggle line wrapping'), T('Open a text file first'));
+            whyOff(_wrapBtn, T('Toggle line wrapping'), _editing ? '' : T('Open a text file first'));
         }
         _rawOk = !!canRaw;
         if (_rawBtn) {
             _rawBtn.disabled = !(_rawOk || singleSelectedFile());
-            whyOff(_rawBtn, T('Open the file in a new tab'), T('Open or tick a file first'));
+            whyOff(_rawBtn, T('Open the file in a new tab'), _editing ? '' : T('Open or tick a file first'));
         }
         _editable = !!canEdit;
         _editNote = editNote || '';
@@ -496,13 +524,12 @@
     function refreshEditBtn() {
         if (!_editBtn) return;
         _editBtn.disabled = !(_editable && _editMode);
-        _editBtn.title = _editNote ||
-            (_editable && !_editMode ? T('Turn on editing with the eye icon first') : T('Edit'));
+        whyOff(_editBtn, T('Edit'), _editNote || (_editing ? '' : (_editMode ? T('Open a text file first') : T('Turn on editing with the eye icon first'))));
     }
 
     function editNote(size) {
         return (size || 0) > _editMaxBytes
-            ? tf('Too large to edit here, the editor takes files up to %s', formatBytes(_editMaxBytes))
+            ? T('Too large to edit here, the editor takes files up to {size}', { size: formatBytes(_editMaxBytes) })
             : '';
     }
 
@@ -545,9 +572,9 @@
     var FOLDER_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>';
 
     var ICON_COLOR = {
-        img: '#1f7ae0', code: '#2f6fe0', md: '#7c3aed', pdf: '#d83a2c',
-        audio: '#d98a1f', video: '#2a82d6', arch: '#4b5563', bin: '#4b5563',
-        sqlite: '#0f9d6b', doc: '#2f63d6', sheet: '#1f9d57', ebook: '#7a45c8', font: '#c43d7a'
+        img: '#1e74d5', code: '#2f6fe0', md: '#7c3aed', pdf: '#d83a2c',
+        audio: '#a36817', video: '#2677c5', arch: '#4b5563', bin: '#4b5563',
+        sqlite: '#0d855b', doc: '#2f63d6', sheet: '#1a864a', ebook: '#7a45c8', font: '#c43d7a'
     };
     function extColorDark(ext) {
         var s = String(ext || '').toLowerCase();
@@ -555,7 +582,8 @@
         var h = 2166136261;
         for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = (h * 16777619) >>> 0; }
         h ^= h >>> 13; h = (h * 0x5bd1e995) >>> 0; h ^= h >>> 15;
-        return 'hsl(' + ((h >>> 0) % 360) + ',60%,42%)';
+        var hue = (h >>> 0) % 360;
+        return 'hsl(' + hue + ',60%,' + (hue > 27 && hue < 202 ? 29 : 42) + '%)';
     }
     var DOC_PAGE = 'M14 2 H6 a2 2 0 0 0 -2 2 v16 a2 2 0 0 0 2 2 h12 a2 2 0 0 0 2 -2 V8 Z';
     var DOC_FOLD = 'M14 2 v6 h6';
@@ -598,7 +626,6 @@
     var _previewFile = null;
     var _editing = false;
     var _editBaseline = '';
-    var _editMtime = 0;
     var _editCtx = null;
 
     function setLoading(target) {
@@ -609,7 +636,7 @@
                 '<div class="fv-loading__bar"></div><div class="fv-loading__bar"></div>' +
                 '<div class="fv-loading__bar"></div>' +
               '</div>' +
-              '<div class="fv-loading__text">' + T('Reading') + '\u2026</div>' +
+              '<div class="fv-loading__text">' + E('Reading') + '\u2026</div>' +
             '</div>';
     }
 
@@ -634,16 +661,16 @@
     }
 
     function folderOverviewHtml() {
-        var q = (_filterEl && _filterEl.value) ? _filterEl.value.trim().toLowerCase() : '';
+        var q = filterText().toLowerCase();
         var rows = [];
         for (var n = 0; n < _lastEntries.length; n++) {
             if (q === '' || _lastEntries[n].name.toLowerCase().indexOf(q) !== -1) rows.push(_lastEntries[n]);
         }
-        if (!rows.length && !_lastParent) return '';
+        if (!rows.length && !_lastParent && q === '') return '';
 
         var pick = _editMode;
         var h = '<div class="fv-fo"><table class="fv-fo__t"><thead><tr>' +
-                  (pick ? '<th class="fv-fo__c"><input type="checkbox" id="fv-fo-all" aria-label="' + T('Select all') + '"></th>' : '') +
+                  (pick ? '<th class="fv-fo__c"><input type="checkbox" id="fv-fo-all" aria-label="' + E('Select all') + '"></th>' : '') +
                   thHtml('name', T('Name'), 'fv-fo__nm') +
                   thHtml('type', T('Type'), '') + thHtml('size', T('Size'), 'fv-fo__r') + thHtml('modified', T('Modified'), '') +
                   thHtml('owner', T('Owner'), '') + thHtml('group', T('Group'), '') + thHtml('mode', T('Mode'), '') +
@@ -658,22 +685,22 @@
         for (var i = 0; i < rows.length; i++) h += foRowHtml(rows[i], pick);
         if (!rows.length) {
             h += '<tr><td colspan="' + cols + '" class="fv-fo__none">' +
-                 (q === '' ? T('This folder is empty.') : T('Nothing matches the filter.')) + '</td></tr>';
+                 (q === '' ? E('This folder is empty.') : E('Nothing matches the filter.')) + '</td></tr>';
         }
-        return h + '</tbody></table></div>';
+        return h + '</tbody></table>' + listNote() + '</div>';
     }
 
     function thHtml(key, label, cls) {
         var on = (_sort.k === key);
         return '<th class="fv-fo__h' + (cls ? ' ' + cls : '') + (on ? ' fv-fo__h--on' : '') + '" data-key="' + key + '"' +
-               ' title="' + T('Sort by this column') + '">' + label +
+               ' title="' + E('Sort by this column') + '">' + esc(label) +
                '<i class="fv-fo__arr" aria-hidden="true">' + (on && _sort.d === 'desc' ? '\u25be' : '\u25b4') + '</i></th>';
     }
 
     function permText(e) { return (_permsFmt === 'symbolic') ? (e.perms || '') : (e.mode || ''); }
     function typeLabel(e) {
         var ty = e.is_dir ? T('Folder') : (CAT_LABEL[e.category] || T('File'));
-        return e.link ? tf('%s link', ty) : ty;
+        return e.link ? T('{type} link', { type: ty }) : ty;
     }
 
     function foRowHtml(e, pick) {
@@ -681,7 +708,7 @@
         var ty = typeLabel(e);
         return '<tr class="fv-fo__row' + (_selected[e.path] ? ' selected' : '') + '"' +
                  ' data-path="' + esc(e.path) + '" data-dir="' + (e.is_dir ? '1' : '0') + '">' +
-                 (pick ? '<td class="fv-fo__c"><input type="checkbox" class="fv-focb"' + (_selected[e.path] ? ' checked' : '') + ' aria-label="' + T('Select') + '"></td>' : '') +
+                 (pick ? '<td class="fv-fo__c"><input type="checkbox" class="fv-focb"' + (_selected[e.path] ? ' checked' : '') + ' aria-label="' + E('Select') + '"></td>' : '') +
                  '<td class="fv-fo__nm"><span class="fv-fo__ico">' + (e.is_dir ? FOLDER_SVG : FILE_SVG) + '</span>' + esc(e.name) + '</td>' +
                  '<td>' + esc(ty) + '</td>' +
                  '<td class="fv-fo__r">' + sizeCell(e) + '</td>' +
@@ -696,7 +723,7 @@
         if (!e.is_dir) return formatBytes(e.size);
         if (_measured[e.path] !== undefined) return formatBytes(_measured[e.path]);
         if (!_cfg.space) return '';
-        return '<button type="button" class="fv-fo__meas">' + T('Measure') + '</button>';
+        return '<button type="button" class="fv-fo__meas">' + E('Measure') + '</button>';
     }
 
     function openFolderRow(tr, path) {
@@ -705,7 +732,7 @@
             var cell = row ? row.querySelector('td') : null;
             if (!cell || cell.querySelector('.fv-fo__wait')) return;
             cell.insertAdjacentHTML('beforeend',
-                '<span class="fv-fo__wait">' + T('waiting for the disk') + '<i></i><i></i><i></i></span>');
+                '<span class="fv-fo__wait">' + E('waiting for the disk') + '<i></i><i></i><i></i></span>');
         }, 400);
 
         loadDir(path).then(function () { clearTimeout(slow); })
@@ -719,21 +746,12 @@
     function measureRow(td, path) {
         td.textContent = '\u2026';
         postJson('space_start', { path: path }).then(function (d) {
-            if (!d || !d.ok) { td.textContent = '?'; td.title = d && d.error ? d.error : 'failed'; return; }
-            var t = setInterval(function () {
-                fetchJson('job_status', 'id=' + encodeURIComponent(d.id)).then(function (r) {
-                    var st = r && r.ok && r.status;
-                    if (!st) { clearInterval(t); td.textContent = '?'; return; }
-                    if (st.state === 'running' || st.state === 'queued') return;
-                    clearInterval(t);
-                    if (st.state === 'done') {
-                        _measured[path] = st.bytes || 0;
-                        td.textContent = formatBytes(_measured[path]);
-                    } else {
-                        td.textContent = '?';
-                    }
-                }).catch(function () { clearInterval(t); td.textContent = '?'; });
-            }, 600);
+            if (!d || !d.ok) { td.textContent = '?'; td.title = (d && d.error) || T('failed'); return; }
+            pollJob(d.id, function (st, over) {
+                if (!over) return;
+                if (st.state === 'done') _measured[path] = st.bytes || 0;
+                td.textContent = st.state === 'done' ? formatBytes(_measured[path]) : '?';
+            });
         });
     }
 
@@ -797,11 +815,11 @@
 
     function buildCrumbsHtml(crumbs, hasManyRoots, fileName) {
         if (!crumbs || !crumbs.length) {
-            return '<span class="fv-crumb cur">' + T('Roots') + '</span>';
+            return '<span class="fv-crumb cur">' + E('Roots') + '</span>';
         }
-        var html = '<span class="fv-crumb-label">' + T('Path') + ':</span>';
+        var html = '<span class="fv-crumb-label">' + E('Path:') + '</span>';
         if (hasManyRoots) {
-            html += '<a class="fv-crumb" data-path="">' + T('Roots') + '</a><span class="fv-crumb-sep">/</span>';
+            html += '<a class="fv-crumb" data-path="">' + E('Roots') + '</a><span class="fv-crumb-sep">/</span>';
         }
         for (var i = 0; i < crumbs.length; i++) {
             var last = (i === crumbs.length - 1);
@@ -848,12 +866,11 @@
         _lastData    = data;
         _lastParent  = (!data.is_root && data.parent) ? data.parent : '';
         _titleEl.textContent = data.root_picker ? T('Roots') : T('Contents');
-        _listEl.setAttribute('data-trunc', data.truncated ? '1' : '0');
         if (!keepSel) _selected = {};
 
         var sel = !data.root_picker;
         _canPick = sel;
-        var cb  = sel ? '<label class="fv-item__cb"><input type="checkbox" class="fv-rowcb" aria-label="' + T('Select') + '"></label>' : '';
+        var cb  = sel ? '<label class="fv-item__cb"><input type="checkbox" class="fv-rowcb" aria-label="' + E('Select') + '"></label>' : '';
         var html = '';
 
         if (!data.is_root && data.parent) {
@@ -861,12 +878,12 @@
                       (sel ? '<span class="fv-item__cb"></span>' : '') +
                       '<div class="fv-ico dir">' + FOLDER_SVG + '</div>' +
                       '<div class="fv-item__meta"><div class="fv-item__name">..</div>' +
-                      '<div class="fv-item__sub"><span class="fv-sub__cell">' + T('Parent folder') + '</span></div></div>' +
+                      '<div class="fv-item__sub"><span class="fv-sub__cell">' + E('Parent folder') + '</span></div></div>' +
                     '</div>';
         }
 
         if (!entries.length) {
-            _listEl.innerHTML = html + '<div class="fv-list-empty">' + T('This folder is empty.') + '</div>';
+            _listEl.innerHTML = html + '<div class="fv-list-empty">' + (data.total ? E('Nothing matches the filter.') : E('This folder is empty.')) + '</div>';
             if (_countEl) _countEl.textContent = '';
             updateOps();
             return;
@@ -892,17 +909,20 @@
                       '</div>' +
                     '</div>';
         }
-        if (data.truncated) {
-            html += '<div class="fv-list-note">' + tf('Only the first %s items are shown. Use the filter on a narrower folder to see the rest.', entries.length) + '</div>';
-        }
-        _listEl.innerHTML = html;
+        _listEl.innerHTML = html + listNote();
         if (keepSel) syncListChecks();
-        if (!_previewFile) showFolderOverview();
         updateOps();
+    }
+
+    function listNote() {
+        return _lastData && _lastData.truncated
+            ? '<div class="fv-list-note">' + E('{part} of {total} items are shown. Sort or filter to reach the rest.', { part: _lastEntries.length, total: _lastData.matches }) + '</div>'
+            : '';
     }
 
     function resortView() {
         if (!_lastData || _lastData.root_picker) return;
+        if (_lastData.partial) { reloadList(true); return; }
         var active = _previewFile ? _previewFile.path : null;
         renderList(_lastData, true);
         applyFilter();
@@ -911,7 +931,7 @@
     }
 
     function orderedPaths() {
-        var q = (_filterEl && _filterEl.value) ? _filterEl.value.trim().toLowerCase() : '';
+        var q = filterText().toLowerCase();
         var out = [];
         for (var i = 0; i < _lastEntries.length; i++) {
             if (q === '' || _lastEntries[i].name.toLowerCase().indexOf(q) !== -1) out.push(_lastEntries[i].path);
@@ -942,10 +962,8 @@
     function onPickDown(e) {
         if (e.shiftKey && e.target && e.target.closest && e.target.closest('.fv-fo__c, .fv-item__cb')) e.preventDefault();
     }
-    function selectAllVisible() {
-        var order = orderedPaths();
-        _selected = {};
-        for (var i = 0; i < order.length; i++) _selected[order[i]] = true;
+    function selectVisible(on) {
+        orderedPaths().forEach(function (p) { if (on) _selected[p] = true; else delete _selected[p]; });
         syncListChecks();
         updateSelUi();
     }
@@ -1017,7 +1035,7 @@
     var LB_X    = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 
     function folderImages() {
-        var q = (_filterEl && _filterEl.value) ? _filterEl.value.trim().toLowerCase() : '';
+        var q = filterText().toLowerCase();
         var out = [];
         for (var i = 0; i < _lastEntries.length; i++) {
             var e = _lastEntries[i];
@@ -1038,9 +1056,9 @@
         ov.className = 'fv-lb fv-lb--loading';
         ov.innerHTML =
             '<img class="fv-lb__img" alt="">' +
-            '<div class="fv-lb__nav fv-lb__nav--prev" role="button" tabindex="0" aria-label="' + T('Previous') + '">' + LB_PREV + '</div>' +
-            '<div class="fv-lb__nav fv-lb__nav--next" role="button" tabindex="0" aria-label="' + T('Next') + '">' + LB_NEXT + '</div>' +
-            '<div class="fv-lb__close" role="button" tabindex="0" aria-label="' + T('Close') + '">' + LB_X + '</div>' +
+            '<div class="fv-lb__nav fv-lb__nav--prev" role="button" tabindex="0" aria-label="' + E('Previous') + '">' + LB_PREV + '</div>' +
+            '<div class="fv-lb__nav fv-lb__nav--next" role="button" tabindex="0" aria-label="' + E('Next') + '">' + LB_NEXT + '</div>' +
+            '<div class="fv-lb__close" role="button" tabindex="0" aria-label="' + E('Close') + '">' + LB_X + '</div>' +
             '<div class="fv-lb__cap"><span class="fv-lb__name"></span><span class="fv-lb__count"></span></div>';
         document.body.appendChild(ov);
         var prevOverflow = document.body.style.overflow;
@@ -1060,7 +1078,7 @@
             ov.classList.remove('fv-lb--broken');
             img.src = serveUrl(e.path, false);
             nameEl.textContent = e.name + (e.size ? ' \u00b7 ' + formatBytes(e.size) : '');
-            countEl.textContent = list.length > 1 ? tf('%s of %s', i + 1, list.length) : '';
+            countEl.textContent = list.length > 1 ? T('{part} of {total}', { part: i + 1, total: list.length }) : '';
             prev.classList.toggle('fv-lb__nav--off', i === 0);
             next.classList.toggle('fv-lb__nav--off', i === list.length - 1);
             if (i + 1 < list.length) { var a = new Image(); a.src = serveUrl(list[i + 1].path, false); }
@@ -1111,11 +1129,9 @@
         }
     }
 
-    function mediaError(path, kind) {
+    function mediaError(path, note) {
         var gen = _pvGen;
-        return function () {
-            if (gen === _pvGen) loadMeta(path, tf('This %s could not be played in the browser. The container or codec may be unsupported.', kind));
-        };
+        return function () { if (gen === _pvGen) loadMeta(path, note); };
     }
 
     function renderVideo(path, name) {
@@ -1125,10 +1141,10 @@
               '<div class="fv-videobox">' +
                 '<video id="fv-media" class="fv-video" controls playsinline preload="metadata"' + (_autoplay ? ' autoplay' : '') + '></video>' +
               '</div>' +
-              '<div class="fv-media-note">' + T('If playback does not start, the container or codec may not be supported by the browser (for example MKV or H.265).') + '</div>' +
+              '<div class="fv-media-note">' + E('If playback does not start, the container or codec may not be supported by the browser (for example MKV or H.265).') + '</div>' +
             '</div>';
         var v = document.getElementById('fv-media');
-        v.addEventListener('error', mediaError(path, T('video')));
+        v.addEventListener('error', mediaError(path, T('This video could not be played in the browser. The container or codec may be unsupported.')));
         v.src = serveUrl(path, false);
         setFileTools(false, true);
     }
@@ -1140,14 +1156,14 @@
               '<audio id="fv-media" class="fv-audio" controls preload="metadata"' + (_autoplay ? ' autoplay' : '') + '></audio>' +
             '</div>';
         var a = document.getElementById('fv-media');
-        a.addEventListener('error', mediaError(path, T('audio')));
+        a.addEventListener('error', mediaError(path, T('This audio file could not be played in the browser. The container or codec may be unsupported.')));
         a.src = serveUrl(path, false);
         setFileTools(false, true);
     }
 
     function truncatedBanner(d) {
         return d.truncated
-            ? '<div class="fv-trunc">' + T('Showing the first part only. This file is larger than the preview limit.') + '</div>'
+            ? '<div class="fv-trunc">' + E('Showing the first part only. This file is larger than the preview limit.') + '</div>'
             : '';
     }
 
@@ -1263,16 +1279,16 @@
         setPvHead(m.name, m.ext ? ('.' + m.ext) : (CAT_LABEL[m.category] || ''), m.category);
 
         var rows = [
-            [T('Type'),     (CAT_LABEL[m.category] || T('File')) + (m.ext ? ' (.' + esc(m.ext) + ')' : '')],
+            [T('Type'),     (CAT_LABEL[m.category] || T('File')) + (m.ext ? ' (.' + m.ext + ')' : '')],
             [T('Size'),     formatBytes(m.size)],
             [T('Modified'), formatDate(m.mtime)],
-            [T('Type id'),  esc(m.mime)],
-            [T('Perms'),    esc((_permsFmt === 'symbolic') ? (m.perms || m.mode) : (m.mode || m.perms))],
-            [T('Path'),     esc(m.path)]
+            [T('Type id'),  m.mime],
+            [T('Perms'),    (_permsFmt === 'symbolic') ? (m.perms || m.mode) : (m.mode || m.perms)],
+            [T('Path'),     m.path]
         ];
         var table = '';
         for (var i = 0; i < rows.length; i++) {
-            table += '<div><span>' + rows[i][0] + '</span><span>' + rows[i][1] + '</span></div>';
+            table += '<div><span>' + esc(rows[i][0]) + '</span><span>' + esc(rows[i][1]) + '</span></div>';
         }
 
         var msg = note || T('This file has no preview available.');
@@ -1285,7 +1301,7 @@
 
     function renderPdf(path, name) {
         setPvHead(name, 'PDF', 'pdf');
-        _bodyEl.innerHTML = '<div class="fv-pdfwrap"><iframe class="fv-pdf" id="fv-pdf" title="' + T('PDF preview') + '"></iframe></div>';
+        _bodyEl.innerHTML = '<div class="fv-pdfwrap"><iframe class="fv-pdf" id="fv-pdf" title="' + E('PDF preview') + '"></iframe></div>';
         document.getElementById('fv-pdf').src = serveUrl(path, false);
         setFileTools(false, true);
     }
@@ -1308,15 +1324,15 @@
         var ex   = d.extract || null;
 
         var head = '<div class="fv-arch-head"><span>' +
-            tf('%s entries', (d.count || 0) + (d.truncated ? '+' : '')) +
-            (d.truncated ? ' ' + tf('(showing the first %s)', d.count) : '') +
-            ' \u00b7 ' + T('listing only, nothing is extracted') + '</span>' +
+            E('{count} entries', { count: (d.count || 0) + (d.truncated ? '+' : '') }) +
+            (d.truncated ? ' ' + E('(showing the first {count})', { count: d.count }) : '') +
+            ' \u00b7 ' + E('listing only, nothing is extracted') + '</span>' +
             (ex && rows.length ? '<button type="button" class="fv-btn fv-btn--primary" id="fv-arch-extract"' +
-                ' data-what="' + esc(extractWhat(ex.folder, d.top)) + '">' + T('Extract') + '</button>' : '') +
+                ' data-what="' + esc(extractWhat(ex.folder, d.top)) + '">' + E('Extract') + '</button>' : '') +
             '</div>';
 
         if (!rows.length) {
-            _bodyEl.innerHTML = head + '<div class="fv-list-empty">' + T('No entries, or this archive could not be listed.') + '</div>';
+            _bodyEl.innerHTML = head + '<div class="fv-list-empty">' + E('No entries, or this archive could not be listed.') + '</div>';
             return;
         }
 
@@ -1340,11 +1356,11 @@
 
     function extractWhat(folder, top) {
         if (top && top.count === 1) {
-            return top.is_dir ? tf('It holds one folder, %s, which comes out as it is.', top.name)
-                              : tf('It holds one file, %s, which comes out as it is.', top.name);
+            return top.is_dir ? T('It holds one folder, {name}, which comes out as it is.', { name: top.name })
+                              : T('It holds one file, {name}, which comes out as it is.', { name: top.name });
         }
-        if (top) return tf('Everything inside goes into a new folder named %s.', folder);
-        return tf('A single file or folder inside comes out as itself, anything more goes into a folder named %s.', folder);
+        if (top) return T('Everything inside goes into a new folder named {name}.', { name: folder });
+        return T('A single file or folder inside comes out as itself, anything more goes into a folder named {name}.', { name: folder });
     }
 
     function refreshExtractBtn() {
@@ -1359,12 +1375,12 @@
         if (!paths.length) return;
         var stem = paths.length === 1 ? baseName(paths[0]).replace(/\.(zip|tar\.gz|tgz|tar\.bz2|tbz2?|tar\.xz|txz|tar|gz|bz2|xz|7z|rar)$/i, '') : baseName(_currentPath || '/');
         var inner =
-            '<label class="fv-field"><span>' + T('Archive name') + '</span>' +
+            '<label class="fv-field"><span>' + E('Archive name') + '</span>' +
               '<div class="fv-namext"><input type="text" class="fv-input" id="fv-cx-name" autocomplete="off" spellcheck="false" value="' + esc(stem) + '">' +
               '<select class="fv-input" id="fv-cx-fmt"><option value="zip">.zip</option><option value="tgz">.tar.gz</option></select></div></label>' +
             '<p class="fv-confirm" style="color:var(--fv-text-dim)">' +
-              (paths.length === 1 ? tf('%s goes in, next to it. Links are left out.', '<b>' + esc(baseName(paths[0])) + '</b>')
-                                  : tf('%s items go in, next to them. Links are left out.', paths.length)) + '</p>' +
+              (paths.length === 1 ? H('{name} goes in, next to it. Links are left out.', { name: '<b>' + esc(baseName(paths[0])) + '</b>' })
+                                  : E('{count} items go in, next to them. Links are left out.', { count: paths.length })) + '</p>' +
             '<div class="fv-modal__err" style="display:none"></div>';
         var ov = modalOpen(T('Compress'), inner, T('Compress'), 'fv-btn--primary', function (ov) {
             var name = ov.querySelector('#fv-cx-name').value.trim();
@@ -1381,22 +1397,22 @@
     function promptExtract(path, name, folder, top) {
         var single = !!(top && top.count === 1), what, label, def;
         if (single) {
-            what  = top.is_dir ? tf('It holds one folder, %s.', '<b>' + esc(top.name) + '</b>') : tf('It holds one file, %s.', '<b>' + esc(top.name) + '</b>');
-            label = T('It comes out next to the archive, under this name');
+            what  = top.is_dir ? H('It holds one folder, {name}.', { name: '<b>' + esc(top.name) + '</b>' }) : H('It holds one file, {name}.', { name: '<b>' + esc(top.name) + '</b>' });
+            label = E('It comes out next to the archive, under this name');
             def   = top.name;
         } else {
-            what  = top ? T('It holds more than one item.') : '';
-            label = top ? T('They go into a new folder next to the archive, named') : T('A single file or folder inside comes out as itself. Anything more goes into a new folder next to the archive, named');
+            what  = top ? E('It holds more than one item.') : '';
+            label = top ? E('They go into a new folder next to the archive, named') : E('A single file or folder inside comes out as itself. Anything more goes into a new folder next to the archive, named');
             def   = folder;
         }
         var inner =
-            '<p class="fv-confirm">' + tf('Extract %s?', '<b>' + esc(name) + '</b>') + (what ? ' ' + what : '') + '</p>' +
+            '<p class="fv-confirm">' + H('Extract {name}?', { name: '<b>' + esc(name) + '</b>' }) + (what ? ' ' + what : '') + '</p>' +
             '<label class="fv-field"><span>' + label + '</span>' +
               '<input type="text" class="fv-input" id="fv-xt-name" autocomplete="off" spellcheck="false" value="' + esc(def) + '"></label>' +
             '<p class="fv-confirm" style="color:var(--fv-text-dim)">' +
-            T('A name that is taken gets a number.') + ' ' +
-            T('Links and special entries in the archive are left out.') + ' ' +
-            T('What comes out takes the owner and permissions of this folder, not what the archive says.') + '</p>' +
+            E('A name that is taken gets a number.') + ' ' +
+            E('Links and special entries in the archive are left out.') + ' ' +
+            E('What comes out takes the owner and permissions of this folder, not what the archive says.') + '</p>' +
             '<div class="fv-modal__err" style="display:none"></div>';
         var ov = modalOpen(T('Extract'), inner, T('Extract'), 'fv-btn--primary', function (ov) {
             var val = ov.querySelector('#fv-xt-name').value.trim();
@@ -1410,24 +1426,51 @@
         var inp = ov.querySelector('#fv-xt-name'); inp.focus(); inp.select();
     }
 
-    function loadDir(path, fromInit) {
-        return new Promise(function (resolve) {
-            leaveEditOk(function () { resolve(loadDirNow(path, fromInit)); },
-                        function () { resolve(); });
+    var _dirGen = 0, _listGen = 0;
+
+    function filterText() { return _filterEl ? _filterEl.value.trim() : ''; }
+
+    function fetchList(path, has) {
+        var q = filterText();
+        return fetchJson('list', 'path=' + encodeURIComponent(path || '') + '&sort=' + _sort.k + '&dir=' + _sort.d +
+            (q ? '&q=' + encodeURIComponent(q) : '') + (has ? '&has=' + encodeURIComponent(baseName(has)) : '')).then(function (data) {
+            if (data) data.q = q;
+            return data;
         });
     }
 
-    function loadDirNow(path, fromInit) {
+    function reloadList(keepSel) {
+        var gen = ++_listGen;
+        return fetchList(_currentPath).then(function (data) {
+            if (gen !== _listGen || !data || !data.ok) return;
+            renderList(data, keepSel);
+            applyFilter();
+            if (_previewFile) markActive(_previewFile.path);
+            updateSelUi();
+        }).catch(function () {});
+    }
+
+    function loadDir(path, fromInit, has) {
+        return new Promise(function (resolve) {
+            leaveEditOk(function () { resolve(loadDirNow(path, fromInit, has)); },
+                        function () { resolve(false); });
+        });
+    }
+
+    function loadDirNow(path, fromInit, has) {
+        var gen = ++_dirGen;
+        _listGen++;
         _currentPath = path || '';
         _lastPick = null;
         clearPreview();
         clearFilter();
         setLoading(_listEl);
-        return fetchJson('list', 'path=' + encodeURIComponent(_currentPath)).then(function (data) {
+        return fetchList(_currentPath, has).then(function (data) {
+            if (gen !== _dirGen) return false;
             if (!data || !data.ok) {
-                if (fromInit && _currentPath !== '') { loadDir('', false); return; }
+                if (fromInit && _currentPath !== '') return loadDir('', false);
                 _listEl.innerHTML = errorBox((data && data.error) || T('Could not read this folder.'));
-                return;
+                return false;
             }
             var manyRoots = (data.roots && data.roots.length > 1);
             _currentPath = data.path || '';
@@ -1436,9 +1479,12 @@
             renderCrumbs(data.breadcrumb, data.is_root, manyRoots);
             renderList(data);
             applyFilter();
+            return true;
         }).catch(function () {
-            if (fromInit && _currentPath !== '') { loadDir('', false); return; }
+            if (gen !== _dirGen) return false;
+            if (fromInit && _currentPath !== '') return loadDir('', false);
             _listEl.innerHTML = errorBox(T('Request failed.'));
+            return false;
         });
     }
 
@@ -1497,23 +1543,23 @@
 
         var html = '<div class="fv-db2">' +
             '<div class="fv-db2-head"><b>' + esc(_db.name) + '</b> \u00b7 ' + formatBytes(d.size || 0) +
-            ' \u00b7 SQLite ' + esc(d.sqlite || '?') + ' \u00b7 ' + (nt === 1 ? tf('%s table', nt) : tf('%s tables', nt)) +
-            (nv ? ', ' + (nv === 1 ? tf('%s view', nv) : tf('%s views', nv)) : '') +
-            ' \u00b7 ' + (d.immutable ? T('opened read only, no locks') : T('opened read only')) + '</div>';
-        if (d.wal) html += '<div class="fv-db2-warn">' + T('Write ahead log present: recent changes by the running app may not appear here.') + '</div>';
-        if (d.counts_partial) html += '<div class="fv-db2-note">' + T('Some row counts were skipped to keep this large database quick to open.') + '</div>';
+            ' \u00b7 SQLite ' + esc(d.sqlite || '?') + ' \u00b7 ' + (nt === 1 ? E('1 table') : E('{count} tables', { count: nt })) +
+            (nv ? ', ' + (nv === 1 ? E('1 view') : E('{count} views', { count: nv })) : '') +
+            ' \u00b7 ' + (d.immutable ? E('opened read only, no locks') : E('opened read only')) + '</div>';
+        if (d.wal) html += '<div class="fv-db2-warn">' + E('Write ahead log present: recent changes by the running app may not appear here.') + '</div>';
+        if (d.counts_partial) html += '<div class="fv-db2-note">' + E('Some row counts were skipped to keep this large database quick to open.') + '</div>';
 
         if (!tables.length) {
-            html += '<div class="fv-list-empty">' + T('No tables found in this database.') + '</div>';
+            html += '<div class="fv-list-empty">' + E('No tables found in this database.') + '</div>';
         } else {
             html += '<div class="fv-db2-list">';
             tables.forEach(function (t, i) {
-                var meta = (t.cols === 1 ? tf('%s col', t.cols) : tf('%s cols', t.cols));
-                if (t.rows !== null && t.rows !== undefined) meta += ' \u00b7 ' + (t.rows === 1 ? tf('%s row', t.rows.toLocaleString()) : tf('%s rows', t.rows.toLocaleString()));
+                var meta = (t.cols === 1 ? E('1 col') : E('{count} cols', { count: t.cols }));
+                if (t.rows !== null && t.rows !== undefined) meta += ' \u00b7 ' + (t.rows === 1 ? E('1 row') : E('{count} rows', { count: t.rows.toLocaleString() }));
                 html += '<div class="fv-db2-trow" data-i="' + i + '">' +
                           '<span class="fv-db2-tico">' + DB_TABLE_SVG + '</span>' +
                           '<span class="fv-db2-tname">' + esc(t.name) + '</span>' +
-                          (t.kind === 'view' ? '<span class="fv-db2-badge">' + T('view') + '</span>' : '') +
+                          (t.kind === 'view' ? '<span class="fv-db2-badge">' + E('view') + '</span>' : '') +
                           '<span class="fv-db2-tmeta">' + meta + '</span>' +
                         '</div>';
             });
@@ -1539,7 +1585,7 @@
                              '&offset=' + offset + '&limit=100').then(function (d) {
             if (!_db || gen !== _pvGen) return;
             if (!d || !d.ok) {
-                _bodyEl.innerHTML = '<div class="fv-db2"><div class="fv-db2-top"><button type="button" class="fv-btn" id="fv-db-back">\u2190 ' + T('Tables') + '</button></div>' +
+                _bodyEl.innerHTML = '<div class="fv-db2"><div class="fv-db2-top"><button type="button" class="fv-btn" id="fv-db-back">\u2190 ' + E('Tables') + '</button></div>' +
                                     errorBox((d && d.error) || T('Could not read this table.')) + '</div>';
                 var bk = _bodyEl.querySelector('#fv-db-back');
                 if (bk) bk.addEventListener('click', renderDbTables);
@@ -1555,15 +1601,15 @@
 
         var html = '<div class="fv-db2 fv-db2--grid">' +
             '<div class="fv-db2-top">' +
-              '<button type="button" class="fv-btn" id="fv-db-back">\u2190 ' + T('Tables') + '</button>' +
+              '<button type="button" class="fv-btn" id="fv-db-back">\u2190 ' + E('Tables') + '</button>' +
               '<span class="fv-db2-ttitle">' + esc(d.table) + '</span>' +
               (rows.length
-                  ? '<span class="fv-db2-range">' + tf('rows %s to %s', from.toLocaleString(), to.toLocaleString()) + '</span>'
-                  : '<span class="fv-db2-norows">' + T('No rows') + '</span>') +
+                  ? '<span class="fv-db2-range">' + E('rows {from} to {to}', { from: from.toLocaleString(), to: to.toLocaleString() }) + '</span>'
+                  : '<span class="fv-db2-norows">' + E('No rows') + '</span>') +
             '</div>';
 
         if (!rows.length && d.offset === 0) {
-            html += '<div class="fv-list-empty">' + T('This table is empty.') + '</div>';
+            html += '<div class="fv-list-empty">' + E('This table is empty.') + '</div>';
         } else {
             html += '<div class="fv-tablewrap"><table class="fv-table"><thead><tr>';
             cols.forEach(function (c) { html += '<th>' + esc(String(c)) + '</th>'; });
@@ -1581,10 +1627,10 @@
         }
 
         html += '<div class="fv-db2-foot">' +
-                  '<span class="fv-db2-note">' + T('Values over 300 characters are clipped') + ' \u00b7 ' + T('blobs shown by size') + '</span>' +
+                  '<span class="fv-db2-note">' + E('Values over 300 characters are clipped') + ' \u00b7 ' + E('blobs shown by size') + '</span>' +
                   '<span class="fv-db2-page">' +
-                    '<button type="button" class="fv-btn" id="fv-db-prev"' + (d.offset > 0 ? '' : ' disabled') + '>\u2190 ' + T('Prev 100') + '</button>' +
-                    '<button type="button" class="fv-btn" id="fv-db-next"' + (d.more ? '' : ' disabled') + '>' + T('Next 100') + ' \u2192</button>' +
+                    '<button type="button" class="fv-btn" id="fv-db-prev"' + (d.offset > 0 ? '' : ' disabled') + '>\u2190 ' + E('Prev 100') + '</button>' +
+                    '<button type="button" class="fv-btn" id="fv-db-next"' + (d.more ? '' : ' disabled') + '>' + E('Next 100') + ' \u2192</button>' +
                   '</span>' +
                 '</div></div>';
         _bodyEl.innerHTML = html;
@@ -1627,6 +1673,8 @@
                 var view = document.getElementById('fv-sheet-view');
                 if (!window.DOMPurify) { view.innerHTML = errorBox(T('The sanitiser did not load, so this sheet cannot be shown.')); return; }
                 view.innerHTML = window.DOMPurify.sanitize(window.XLSX.utils.sheet_to_html(wb.Sheets[n], { editable: false }));
+                var table = view.querySelector('table');
+                if (table) table.className = 'fv-table';
             }
             var tabsEl = _bodyEl.querySelectorAll('.fv-sheet__tab');
             for (var j = 0; j < tabsEl.length; j++) {
@@ -1677,8 +1725,8 @@
                 '<div class="fv-ebook">' +
                   '<div class="fv-ebook__view" id="fv-ebook-view"></div>' +
                   '<div class="fv-ebook__nav">' +
-                    '<button type="button" class="fv-pv-btn" id="fv-ebook-prev">' + T('Previous') + '</button>' +
-                    '<button type="button" class="fv-pv-btn" id="fv-ebook-next">' + T('Next') + '</button>' +
+                    '<button type="button" class="fv-pv-btn" id="fv-ebook-prev">' + E('Previous') + '</button>' +
+                    '<button type="button" class="fv-pv-btn" id="fv-ebook-next">' + E('Next') + '</button>' +
                   '</div>' +
                 '</div>';
             var book = window.ePub(buf);
@@ -1707,8 +1755,9 @@
     function sidecarNote(name) {
         var m = /^(.*\.(?:db|db3|sqlite|sqlite3))-(wal|shm|journal)$/i.exec(name);
         if (!m) return '';
-        var what = { wal: T('write-ahead log'), shm: T('shared memory file'), journal: T('rollback journal') }[m[2]];
-        return tf('This is the SQLite %s for %s, not a database of its own. Open that file to browse the data.', what, m[1]);
+        return { wal: T('This is the SQLite write-ahead log for {name}, not a database of its own. Open that file to browse the data.', { name: m[1] }),
+                 shm: T('This is the SQLite shared memory file for {name}, not a database of its own. Open that file to browse the data.', { name: m[1] }),
+                 journal: T('This is the SQLite rollback journal for {name}, not a database of its own. Open that file to browse the data.', { name: m[1] }) }[m[2].toLowerCase()];
     }
 
     function openFile(item) {
@@ -1747,7 +1796,7 @@
                          font:  [_fontMaxBytes,  T('fonts')] };
             var cap = caps[cat];
             loadMeta(path, (cap && size > 0)
-                ? tf('This file is over the %s preview limit for %s.', formatBytes(cap[0]), cap[1])
+                ? T('This file is over the {size} preview limit for {type}.', { size: formatBytes(cap[0]), type: cap[1] })
                 : sidecarNote(name));
             return;
         }
@@ -1759,9 +1808,15 @@
         if (_filterEl && _filterEl.value !== '') _filterEl.value = '';
     }
 
+    var _filterTimer = null;
+    function onFilter() {
+        clearTimeout(_filterTimer);
+        if (_lastData && _lastData.partial) _filterTimer = setTimeout(function () { reloadList(true); }, 250);
+        else applyFilter();
+    }
+
     function applyFilter() {
-        if (!_filterEl) return;
-        var q = _filterEl.value.trim().toLowerCase();
+        var q = filterText().toLowerCase();
         var items = _listEl.querySelectorAll('.fv-item');
         var shown = 0, total = 0;
         for (var i = 0; i < items.length; i++) {
@@ -1773,13 +1828,14 @@
             it.style.display = match ? '' : 'none';
             if (match) shown++;
         }
+        if (_lastData && _lastData.partial) { total = _lastData.total; shown = _lastData.matches; }
         if (_countEl) {
-            var trunc = (_listEl.getAttribute('data-trunc') === '1');
             _countEl.textContent = (q === '')
-                ? (total ? (total === 1 && !trunc ? T('1 item') : tf('%s items', total + (trunc ? '+' : ''))) : '')
-                : tf('%s of %s', shown, total + (trunc ? '+' : ''));
+                ? (total ? (total === 1 ? T('1 item') : T('{count} items', { count: total })) : '')
+                : T('{part} of {total}', { part: shown, total: total });
         }
         if (!_previewFile) showFolderOverview();
+        updateOps();
     }
 
     function visibleItems() {
@@ -1805,7 +1861,7 @@
         if (!inFilter && (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'a' || e.key === 'A')) {
             if (!_editMode || !_canPick || _previewFile) return;
             e.preventDefault();
-            selectAllVisible();
+            selectVisible(true);
             return;
         }
         if (!inFilter && e.key === 'Delete' && _deleteBtn && !_deleteBtn.disabled) { e.preventDefault(); promptDelete(); return; }
@@ -1821,6 +1877,7 @@
                 : ((i < 0) ? 0 : Math.max(0, i - 1));
             setKbd(items, i);
         } else if (e.key === 'Enter') {
+            if (_lastData && _lastData.partial && _lastData.q !== filterText()) return;
             var its = visibleItems();
             var f = kbdIndex(its);
             var target = (f >= 0) ? its[f] : null;
@@ -1835,7 +1892,7 @@
                 else openFile(target);
             }
         } else if (e.key === 'Escape') {
-            if (_filterEl && _filterEl.value !== '') { clearFilter(); applyFilter(); }
+            if (_filterEl && _filterEl.value !== '') { clearFilter(); onFilter(); }
             else if (_previewFile || _spaceMode || _searchMode) leaveEditOk(clearPreview);
         }
     }
@@ -1869,7 +1926,7 @@
         }
     }
 
-    function selectedPaths() { return Object.keys(_selected); }
+    function selectedPaths() { return orderedPaths().filter(function (p) { return _selected[p]; }); }
     function selCount() { return selectedPaths().length; }
 
     function singleSelectedFile() {
@@ -1936,14 +1993,58 @@
         whyOff(_locateBtn, T('Which disk holds this'), T('Open a folder on a disk, a pool or a share first'));
         whyOff(_searchBtn, singleSelectedFolder() ? T('Search below the ticked folder') : T('Search below this folder'), T('Open a folder first'));
         whyOff(_hashBtn, T('Checksum of the open or ticked file'), T('Open or tick a file first'));
-        whyOff(_rawBtn, T('Open the file in a new tab'), T('Open or tick a file first'));
-        whyOff(_wrapBtn, T('Toggle line wrapping'), T('Open a text file first'));
+        whyOff(_rawBtn, T('Open the file in a new tab'), _editing ? '' : T('Open or tick a file first'));
+        whyOff(_wrapBtn, T('Toggle line wrapping'), _editing ? '' : T('Open a text file first'));
         whyOff(_spaceBtn, singleSelectedFolder() ? T('Analyse the space of the ticked folder') : T('Analyse folder space'), T('Open a folder first'));
     }
 
     function whyOff(btn, label, reason) {
         if (!btn) return;
         btn.title = (btn.disabled && reason) ? reason : label;
+        if (btn === _tipBtn) tipShow(btn);
+    }
+
+    var _tipEl = null, _tipBtn = null, _tipTitle = '', _tipPressed = null;
+
+    function tipHide() {
+        if (!_tipBtn) return;
+        if (!_tipBtn.title) _tipBtn.title = _tipTitle;
+        _tipBtn = null;
+        _tipEl.classList.remove('fv-tip--on');
+    }
+
+    function tipShow(btn, wordOnly) {
+        tipHide();
+        if (!btn || btn.getAttribute('aria-expanded') === 'true') return;
+        var word = btn.querySelector('span').textContent;
+        _tipBtn = btn;
+        _tipTitle = btn.title;
+        btn.removeAttribute('title');
+        _tipEl.innerHTML = '<b>' + esc(word) + '</b>' + (!wordOnly && _tipTitle && _tipTitle !== word ? '<span>' + esc(_tipTitle) + '</span>' : '');
+        _tipEl.style.left = 0;
+        var at = btn.getBoundingClientRect(), mid = at.left + at.width / 2, w = _tipEl.offsetWidth;
+        var left = Math.max(8, Math.min(mid - w / 2, document.documentElement.clientWidth - w - 8));
+        _tipEl.style.left = left + 'px';
+        _tipEl.style.top = (at.bottom + 9) + 'px';
+        _tipEl.style.setProperty('--fv-tip-at', (mid - left) + 'px');
+        _tipEl.classList.add('fv-tip--on');
+    }
+
+    function bindTips() {
+        function iconAt(e) { return e.target.closest('.fv-bar--icons .fv-opbtn'); }
+        _tipEl = document.createElement('div');
+        _tipEl.className = 'fv-tip';
+        _rootEl.appendChild(_tipEl);
+        _rootEl.addEventListener('pointerover', function (e) {
+            var btn = e.pointerType === 'touch' ? null : iconAt(e);
+            if (btn && btn === _tipPressed) return;
+            _tipPressed = null;
+            if (btn !== _tipBtn) tipShow(btn);
+        });
+        _rootEl.addEventListener('pointerdown', function (e) { tipHide(); _tipPressed = iconAt(e); });
+        _rootEl.addEventListener('focusin', function (e) { if (e.target.matches(':focus-visible')) tipShow(iconAt(e)); });
+        ['pointerleave', 'focusout'].forEach(function (ev) { _rootEl.addEventListener(ev, tipHide); });
+        window.addEventListener('scroll', tipHide);
     }
 
     function setMode(edit) {
@@ -2022,6 +2123,7 @@
             if (document.activeElement && document.activeElement.tagName === 'TEXTAREA') return;
             var ok = _modal.querySelector('.fv-modal__ok');
             if (ok && !ok.disabled) { e.preventDefault(); ok.click(); }
+            else if (!_modal.contains(document.activeElement)) e.preventDefault();
         }
     }
     function modalOpen(title, inner, okLabel, okClass, onOk, okOnly) {
@@ -2035,7 +2137,7 @@
               '<div class="fv-modal__head">' + esc(title) + '</div>' +
               '<div class="fv-modal__body">' + inner + '</div>' +
               '<div class="fv-modal__foot">' +
-                (okOnly ? '' : '<button type="button" class="fv-btn fv-modal__cancel">' + T('Cancel') + '</button>') +
+                (okOnly ? '' : '<button type="button" class="fv-btn fv-modal__cancel">' + E('Cancel') + '</button>') +
                 '<button type="button" class="fv-btn ' + (okClass || 'fv-btn--primary') + ' fv-modal__ok">' + esc(okLabel || 'OK') + '</button>' +
               '</div>' +
             '</div>';
@@ -2058,6 +2160,10 @@
     function modalBusy(ov, on) {
         var ok = ov.querySelector('.fv-modal__ok');
         if (ok) ok.disabled = !!on;
+    }
+    function modalFail(ov, title, msg) {
+        if (_modal === ov) { modalError(ov, msg); modalBusy(ov, false); }
+        else noteModal(title, '<p class="fv-confirm">' + esc(msg) + '</p>');
     }
 
     var _favs    = [];
@@ -2102,7 +2208,7 @@
     function favRender() {
         if (!_favMenuEl) return;
         if (!_favs.length) {
-            _favMenuEl.innerHTML = '<div class="fv-fav-empty">' + T('No favourites yet') + '</div>';
+            _favMenuEl.innerHTML = '<div class="fv-fav-empty">' + E('No favourites yet') + '</div>';
             return;
         }
         var h = '';
@@ -2126,6 +2232,7 @@
         if (_favOpen) { favMenuClose(); return; }
         favLoad().then(function () {
             favRender();
+            tipHide();
             _favOpen = true;
             if (_favMenuEl) _favMenuEl.hidden = false;
             if (_favBtn) _favBtn.setAttribute('aria-expanded', 'true');
@@ -2139,10 +2246,15 @@
         if (!f) return;
         if (f.is_dir) { loadDir(path); return; }
 
-        var parent = path.replace(/\/[^/]+$/, '');
-        loadDir(parent).then(function () {
-            var row = findRow(path);
-            if (row) openFile(row);
+        openInFolder(path);
+    }
+    function openInFolder(path) {
+        loadDir(path.slice(0, path.lastIndexOf('/')) || '/', false, path).then(function (ok) {
+            var row = ok ? findRow(path) : null;
+            if (!row) return;
+            if (row.getAttribute('data-dir') === '1') { loadDir(path); return; }
+            openFile(row);
+            if (row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
         });
     }
 
@@ -2158,14 +2270,14 @@
         }
         return null;
     }
-    function opMsg(label, d) { return (d && d.error) ? (label + ': ' + d.error) : tf('%s failed.', label); }
+    function opMsg(label, d) { return d && d.error ? T('{action}: {error}', { action: label, error: d.error }) : T('{action} failed.', { action: label }); }
 
     function refreshRows(paths) {
         if (!_currentPath || !paths || !paths.length) return;
         var want = {};
         for (var i = 0; i < paths.length; i++) want[paths[i]] = true;
 
-        fetchJson('list', 'path=' + encodeURIComponent(_currentPath)).then(function (d) {
+        fetchList(_currentPath).then(function (d) {
             if (!d || !d.ok) return;
             var entries = d.entries || [];
             for (var j = 0; j < entries.length; j++) {
@@ -2184,7 +2296,8 @@
     }
 
     function refreshAfter(selectPath) {
-        return loadDir(_currentPath).then(function () {
+        if (_editing) return reloadList(false);
+        return loadDir(_currentPath, false, selectPath).then(function () {
             if (!selectPath) return;
             var row = findRow(selectPath);
             if (row) { row.classList.add('active'); if (row.scrollIntoView) row.scrollIntoView({ block: 'nearest' }); }
@@ -2194,11 +2307,11 @@
     function promptCreate() {
         if (!_currentPath) return;
         var inner =
-            '<label class="fv-field"><span>' + T('Name') + '</span>' +
+            '<label class="fv-field"><span>' + E('Name') + '</span>' +
               '<input type="text" class="fv-input" id="fv-new-name" autocomplete="off" spellcheck="false" placeholder="new-file.txt"></label>' +
             '<div class="fv-radio">' +
-              '<label><input type="radio" name="fv-kind" value="file" checked> ' + T('File') + '</label>' +
-              '<label><input type="radio" name="fv-kind" value="dir"> ' + T('Folder') + '</label>' +
+              '<label><input type="radio" name="fv-kind" value="file" checked> ' + E('File') + '</label>' +
+              '<label><input type="radio" name="fv-kind" value="dir"> ' + E('Folder') + '</label>' +
             '</div>' +
             '<div class="fv-modal__err" style="display:none"></div>';
         var ov = modalOpen(T('Create in this folder'), inner, T('Create'), 'fv-btn--primary', function (ov) {
@@ -2217,10 +2330,13 @@
 
     function promptRename() {
         var paths = selectedPaths();
-        if (paths.length !== 1) return;
-        var target = paths[0], cur = baseName(target);
+        if (paths.length === 1) beforeTouching(paths, function () { openRename(paths[0]); });
+    }
+
+    function openRename(target) {
+        var cur = baseName(target);
         var inner =
-            '<label class="fv-field"><span>' + T('New name') + '</span>' +
+            '<label class="fv-field"><span>' + E('New name') + '</span>' +
               '<input type="text" class="fv-input" id="fv-rn-name" autocomplete="off" spellcheck="false"></label>' +
             '<div class="fv-modal__err" style="display:none"></div>';
         var ov = modalOpen(T('Rename'), inner, T('Rename'), 'fv-btn--primary', function (ov) {
@@ -2243,38 +2359,41 @@
 
     function promptDelete() {
         var paths = selectedPaths();
-        if (!paths.length) return;
+        if (paths.length) beforeTouching(paths, function () { openDelete(paths); });
+    }
+
+    function openDelete(paths, note) {
         var noBin = paths[0].split('/').filter(Boolean).length < 4;
-        var what  = paths.length === 1 ? '<b>' + esc(baseName(paths[0])) + '</b>' : '<b>' + tf('%s items', paths.length) + '</b>';
+        var what  = paths.length === 1 ? '<b>' + esc(baseName(paths[0])) + '</b>' : '<b>' + E('{count} items', { count: paths.length }) + '</b>';
         var binOk = _recycleOn && !noBin;
-        var permQ = tf('Permanently delete %s? This cannot be undone.', what);
+        var permQ = H('Permanently delete {what}? This cannot be undone.', { what: what });
         var inner =
+            (note ? '<p class="fv-confirm" style="color:var(--fv-warn-text);margin-bottom:.6rem">' + note + '</p>' : '') +
             '<p class="fv-confirm" id="fv-del-q">' + (binOk
-                ? tf('Move %s to the Recycle Bin?', what)
-                : permQ + (_recycleOn ? ' ' + T('The recycle bin lives inside each share, and there is none at this level.') : '')) +
+                ? H('Move {what} to the Recycle Bin?', { what: what })
+                : permQ + (_recycleOn ? ' ' + E('The recycle bin lives inside each share, and there is none at this level.') : '')) +
             '</p>' +
-            (binOk ? '<label class="fv-check"><input type="checkbox" id="fv-del-perm"> ' + T('Delete permanently, skip the Recycle Bin') + '</label>' : '') +
+            (binOk ? '<label class="fv-check"><input type="checkbox" id="fv-del-perm"> ' + E('Delete permanently, skip the Recycle Bin') + '</label>' : '') +
             '<div class="fv-modal__err" style="display:none"></div>';
         var ov = modalOpen(T('Delete'), inner, T('Delete'), 'fv-btn--danger', function (ov) {
             var perm = ov.querySelector('#fv-del-perm');
             modalBusy(ov, true);
-            postJson('delete', { paths: JSON.stringify(paths), permanent: (perm && perm.checked) ? 1 : 0 }).then(function (d) {
-                modalClose();
-                clearPreview();
-                refreshAfter(null).then(function () {
-                    var failed = (d && d.failed) || [];
-                    if (!d || !d.ok) {
-                        noteModal(T('Delete'), '<p class="fv-confirm">' + esc((d && d.error) || T('Delete failed.')) + '</p>');
-                    } else if (failed.length) {
-                        noteModal(T('Delete'), '<p class="fv-confirm">' + T('Some items were not deleted:') + '</p>' +
-                            '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + failed.map(esc).join('<br>') + '</p>');
-                    }
-                });
+            postJson('delete', { paths: JSON.stringify(paths), mode: (binOk && !(perm && perm.checked)) ? 'trash' : 'permanent' }).then(function (d) {
+                if (d.bin_off) {
+                    _recycleOn = false;
+                    openDelete(paths, E('The Recycle Bin was switched off in the settings meanwhile. Nothing was deleted.'));
+                    return;
+                }
+                if (!d.ok) { modalFail(ov, T('Delete'), d.error || T('Delete failed.')); reloadList(true); return; }
+                if (d.job) { openProgress('delete', d.job, ov); return; }
+                if (_modal === ov) modalClose();
+                refreshAfter(null);
+                if (d.failed && d.failed.length) noteModal(T('Delete'), failedHtml(T('Some items were not deleted:'), d.failed));
             });
         });
         var cb = ov.querySelector('#fv-del-perm');
         if (cb) cb.addEventListener('change', function () {
-            ov.querySelector('#fv-del-q').innerHTML = cb.checked ? permQ : tf('Move %s to the Recycle Bin?', what);
+            ov.querySelector('#fv-del-q').innerHTML = cb.checked ? permQ : H('Move {what} to the Recycle Bin?', { what: what });
         });
     }
 
@@ -2320,22 +2439,22 @@
     function renderUploadIdle() {
         _bodyEl.innerHTML =
             '<div class="fv-uppanel">' +
-              '<div class="fv-uppanel__title">' + tf('Upload to %s', '<span>' + esc(baseName(_currentPath || '/')) + '</span>') + '</div>' +
+              '<div class="fv-uppanel__title">' + H('Upload to {name}', { name: '<span>' + esc(baseName(_currentPath || '/')) + '</span>' }) + '</div>' +
               '<div class="fv-up2-drop" id="fv-up-drop">' +
                 '<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 13v8"/><path d="M8 17l4-4 4 4"/><path d="M20 16.6A5 5 0 0 0 18 7h-1.3A8 8 0 1 0 4 14.9"/></svg>' +
-                '<p>' + T('Drop files or a folder here') + '</p>' +
+                '<p>' + E('Drop files or a folder here') + '</p>' +
                 '<div class="fv-up2-pickers">' +
-                  '<button type="button" class="fv-btn" id="fv-up-pick">' + T('Choose files') + '</button>' +
-                  '<button type="button" class="fv-btn" id="fv-up-pickdir">' + T('Choose folder') + '</button>' +
+                  '<button type="button" class="fv-btn" id="fv-up-pick">' + E('Choose files') + '</button>' +
+                  '<button type="button" class="fv-btn" id="fv-up-pickdir">' + E('Choose folder') + '</button>' +
                 '</div>' +
                 '<input type="file" id="fv-up-input" multiple style="display:none">' +
                 '<input type="file" id="fv-up-inputdir" webkitdirectory style="display:none">' +
               '</div>' +
               '<div class="fv-up2-list" id="fv-up-list"></div>' +
-              '<label class="fv-check"><input type="checkbox" id="fv-up-over"> ' + T('Overwrite files with the same name') + '</label>' +
+              '<label class="fv-check"><input type="checkbox" id="fv-up-over"> ' + E('Overwrite files with the same name') + '</label>' +
               '<div class="fv-up2-actions">' +
-                '<button type="button" class="fv-btn" id="fv-up-cancel">' + T('Cancel') + '</button>' +
-                '<button type="button" class="fv-btn fv-btn--primary" id="fv-up-go" disabled>' + T('Upload') + '</button>' +
+                '<button type="button" class="fv-btn" id="fv-up-cancel">' + E('Cancel') + '</button>' +
+                '<button type="button" class="fv-btn fv-btn--primary" id="fv-up-go" disabled>' + E('Upload') + '</button>' +
               '</div>' +
             '</div>';
 
@@ -2345,13 +2464,13 @@
         function renderQueue() {
             list.innerHTML = _upQueue.map(function (it, i) {
                 return '<div class="fv-up2-row">' +
-                         '<button type="button" class="fv-up2-del" data-i="' + i + '" title="' + T('Remove') + '" aria-label="' + T('Remove') + '">\u00d7</button>' +
+                         '<button type="button" class="fv-up2-del" data-i="' + i + '" title="' + E('Remove') + '" aria-label="' + E('Remove') + '">\u00d7</button>' +
                          '<span class="fv-up2-name">' + upLabelHtml(it) + '</span>' +
-                         '<span class="fv-up2-size">' + fmtBytes(it.file.size) + '</span>' +
+                         '<span class="fv-up2-size">' + formatBytes(it.file.size) + '</span>' +
                        '</div>';
             }).join('');
             go.disabled = !_upQueue.length;
-            go.textContent = _upQueue.length ? (_upQueue.length === 1 ? tf('Upload %s file', 1) : tf('Upload %s files', _upQueue.length)) : T('Upload');
+            go.textContent = _upQueue.length ? (_upQueue.length === 1 ? T('Upload 1 file') : T('Upload {count} files', { count: _upQueue.length })) : T('Upload');
         }
         function pushPlain(fileList) {
             for (var i = 0; i < fileList.length; i++) _upQueue.push({ file: fileList[i], name: fileList[i].name, subpath: '' });
@@ -2428,19 +2547,22 @@
     function startPanelUpload(items, conflict) {
         var total = items.length, totalBytes = 0;
         items.forEach(function (it) { totalBytes += it.file.size; });
-        var qi = 0, done = 0, completedBytes = 0, failed = [], cancelled = false, finished = false, killed = false;
+        var qi = 0, done = 0, good = 0, completedBytes = 0, failed = [], cancelled = false, finished = false, killed = false;
         var workers = Math.min(UPLOAD_PARALLEL, total) || 1;
         var activeWorkers = workers;
         var live = {};
         var controls = {};
 
-        _upActive = { kill: function () { killed = true; cancelled = true; for (var k in controls) { if (controls[k] && controls[k].abort) controls[k].abort(); } } };
+        _upActive = {
+            kill: function () { killed = true; cancelled = true; for (var k in controls) { if (controls[k] && controls[k].abort) controls[k].abort(); } },
+            leave: function () { cancelled = true; for (var k in controls) controls[k].leave(); }
+        };
 
         _bodyEl.innerHTML =
             '<div class="fv-uppanel">' +
               '<div class="fv-up2-overall"><span id="fv-up-done"></span><span class="sub" id="fv-up-bytes"></span></div>' +
               '<div class="fv-up2-slots" id="fv-up-slots"></div>' +
-              '<div class="fv-up2-actions"><button type="button" class="fv-btn fv-btn--danger" id="fv-up-stop">' + T('Cancel') + '</button></div>' +
+              '<div class="fv-up2-actions"><button type="button" class="fv-btn fv-btn--danger" id="fv-up-stop">' + E('Cancel') + '</button></div>' +
             '</div>';
         var slotsEl = _bodyEl.querySelector('#fv-up-slots');
         var doneEl  = _bodyEl.querySelector('#fv-up-done');
@@ -2457,8 +2579,8 @@
             if (killed) return;
             var sent = completedBytes; for (var k in live) sent += live[k];
             if (sent > totalBytes) sent = totalBytes;
-            doneEl.innerHTML = (total === 1 ? tf('%s of %s file done', '<b>' + done + '</b>', total) : tf('%s of %s files done', '<b>' + done + '</b>', total));
-            bytesEl.textContent = tf('%s of %s', fmtBytes(sent), fmtBytes(totalBytes)) + ' \u00b7 ' + tf('%s at once', workers);
+            doneEl.innerHTML = (total === 1 ? H('{done} of 1 file done', { done: '<b>' + done + '</b>' }) : H('{done} of {total} files done', { done: '<b>' + done + '</b>', total: total }));
+            bytesEl.textContent = T('{part} of {total}', { part: formatBytes(sent), total: formatBytes(totalBytes) }) + ' \u00b7 ' + T('{count} at once', { count: workers });
         }
         function makeSlot() {
             var el = document.createElement('div');
@@ -2471,14 +2593,16 @@
         function finish() {
             if (finished || killed) return; finished = true; _upActive = null;
             loadDir(_currentPath);
-            var okN = total - failed.length;
-            var msg = cancelled ? (T('Upload cancelled') + (done ? (' \u2014 ' + tf('%s of %s uploaded', okN, total)) : '') + '.')
-                    : (failed.length === total ? T('Upload failed.') : (T('Done') + ' \u2014 ' + tf('%s of %s uploaded', okN, total) + '.'));
-            var extra = failed.length ? '<div class="fv-up2-failed">' + T('Failed:') + '<br>' + failed.map(esc).join('<br>') + '</div>' : '';
+            _uploadMode = true;
+            if (_pvEl) _pvEl.classList.add('fv-preview--active');
+            var n = { done: good, total: total };
+            var msg = cancelled ? (good ? T('Upload cancelled, {done} of {total} uploaded.', n) : T('Upload cancelled.'))
+                    : (failed.length === total ? T('Upload failed.') : T('Done, {done} of {total} uploaded.', n));
+            var extra = failed.length ? '<div class="fv-up2-failed">' + E('Failed:') + '<br>' + failed.map(esc).join('<br>') + '</div>' : '';
             _bodyEl.innerHTML =
                 '<div class="fv-uppanel">' +
                   '<div class="fv-up2-msg">' + esc(msg) + '</div>' + extra +
-                  '<div class="fv-up2-actions"><button type="button" class="fv-btn fv-btn--primary" id="fv-up-close">' + T('Close') + '</button></div>' +
+                  '<div class="fv-up2-actions"><button type="button" class="fv-btn fv-btn--primary" id="fv-up-close">' + E('Close') + '</button></div>' +
                 '</div>';
             var cb = _bodyEl.querySelector('#fv-up-close');
             if (cb) cb.addEventListener('click', function () { clearPreview(); });
@@ -2504,7 +2628,7 @@
                     renderOverall();
                 },
                 function (ok, err) {
-                    done++; completedBytes += it.file.size; live[wid] = 0; delete controls[wid];
+                    done++; if (ok) good++; completedBytes += it.file.size; live[wid] = 0; delete controls[wid];
                     if (!ok && !cancelled) failed.push((it.subpath ? it.subpath + '/' : '') + it.name + (err ? ' - ' + err : ''));
                     renderOverall();
                     runWorker(slot, wid);
@@ -2516,22 +2640,33 @@
     }
 
     function sendOneFile(it, conflict, control, onProg, onDone) {
-        var file = it.file, offset = 0, aborter = null, stopped = false;
-        var uid = uid12();
-        control.abort = function () { stopped = true; if (aborter) aborter.abort(); };
+        var file = it.file, offset = 0, aborter = null, sending = false, sent = false, stopped = false, over = false;
+        var uid = uid12(), dest = _currentPath;
+
+        function settle(ok, err) {
+            if (over) return;
+            over = true;
+            if (!ok && sent) postJson('upload_cancel', { uid: uid, dest: dest, subpath: it.subpath || '' }, true);
+            onDone(ok, err);
+        }
+        control.abort = function () {
+            stopped = true;
+            if (!sending) { settle(false, T('cancelled')); return; }
+            setTimeout(function () { if (!over) aborter.abort(); }, 3000);
+        };
+        control.leave = function () { settle(false, T('cancelled')); };
 
         function step() {
             var end = Math.min(offset + UPLOAD_CHUNK, file.size);
             var last = end >= file.size;
             var reader = new FileReader();
-            reader.onerror = function () { if (!stopped) onDone(false, T('read error')); };
-            reader.onloadend = function (e) {
-                if (stopped) return;
-                if (!e.target || e.target.readyState !== FileReader.DONE) return;
-                var b64; try { b64 = btoa(e.target.result); } catch (err) { onDone(false, T('encode error')); return; }
+            reader.onerror = function () { settle(false, T('read error')); };
+            reader.onload = function (e) {
+                if (over) return;
+                var b64; try { b64 = btoa(e.target.result); } catch (err) { settle(false, T('encode error')); return; }
                 var body = 'csrf_token=' + encodeURIComponent(csrfToken()) +
                            '&uid=' + encodeURIComponent(uid) +
-                           '&dest=' + encodeURIComponent(_currentPath) +
+                           '&dest=' + encodeURIComponent(dest) +
                            '&subpath=' + encodeURIComponent(it.subpath || '') +
                            '&name=' + encodeURIComponent(it.name) +
                            '&offset=' + offset +
@@ -2539,24 +2674,26 @@
                            '&conflict=' + encodeURIComponent(conflict) +
                            (last ? '&last=1' : '') +
                            '&data=' + encodeURIComponent(b64);
-                aborter = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                aborter = new AbortController();
+                sending = sent = true;
                 fetch(apiUrl('upload', ''), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRF-TOKEN': csrfToken() },
                     credentials: 'same-origin',
                     body: body,
-                    signal: aborter ? aborter.signal : undefined
+                    signal: aborter.signal
                 }).then(function (r) {
                     return r.text().then(function (t) {
-                        try { return JSON.parse(t); }
+                        try { return serverText(JSON.parse(t)); }
                         catch (e2) { return { ok: false, error: (t && t.trim()) ? ('server: ' + t.replace(/\s+/g, ' ').slice(0, 140)) : ('HTTP ' + r.status) }; }
                     });
                 }).then(function (d) {
-                    if (!d || !d.ok) { onDone(false, (d && d.error) || 'failed'); return; }
+                    sending = false;
+                    if (!d || !d.ok) { settle(false, (d && d.error) || T('failed')); return; }
                     offset = end; onProg(offset);
-                    if (last) onDone(true); else step();
-                }).catch(function (e) {
-                    onDone(false, (e && e.name === 'AbortError') ? T('cancelled') : T('network error'));
+                    if (last) settle(true); else if (stopped) settle(false, T('cancelled')); else step();
+                }).catch(function () {
+                    settle(false, stopped ? T('cancelled') : T('network error'));
                 });
             };
             reader.readAsBinaryString(file.slice(offset, end));
@@ -2566,12 +2703,12 @@
 
     var _spaceMode = false;
     var _spJobId = '';
-    var _spTimer = null;
+    var _spStop = null;
     var _spPath = '';
     var _spCancelling = false;
 
     function resetSpace() {
-        if (_spTimer) { clearInterval(_spTimer); _spTimer = null; }
+        if (_spStop) { _spStop(); _spStop = null; }
         if (_spaceMode && _spJobId) { postJson('job_cancel', { id: _spJobId }); spClearJob(); }
         _spaceMode = false; _spJobId = ''; _spCancelling = false;
     }
@@ -2597,39 +2734,30 @@
             if (_pvToolsEl) _pvToolsEl.innerHTML = '';
             setFileTools(false, false);
         }
-        _bodyEl.innerHTML = '<div class="fv-sppanel">' + spHead('') + '<div class="fv-sp-line">' + T('Starting the scan') + '\u2026</div></div>';
+        _bodyEl.innerHTML = '<div class="fv-sppanel">' + spHead('') + '<div class="fv-sp-line">' + E('Starting the scan') + '\u2026</div></div>';
         postJson('space_start', { path: path }).then(function (d) {
             if (!_spaceMode) return;
-            if (!d || !d.ok) { renderSpaceError((d && d.error) || 'failed'); return; }
-            _spJobId = d.id;
+            if (!d || !d.ok) { renderSpaceError((d && d.error) || T('failed')); return; }
             spSaveJob(d.id, path);
-            _spTimer = setInterval(pollSpace, 500);
-            pollSpace();
+            pollSpace(d.id);
         });
     }
 
-    function pollSpace() {
-        if (!_spaceMode || !_spJobId) return;
-        fetchJson('job_status', 'id=' + encodeURIComponent(_spJobId)).then(function (d) {
-            if (!_spaceMode || !_spJobId) return;
-            var st = d && d.status;
-            if (!d || !d.ok || !st) { stopSpacePoll(); renderSpaceError((d && d.error) || T('job lost')); return; }
-            if (st.state === 'running' || st.state === 'queued') { renderSpaceProgress(st); return; }
-            stopSpacePoll();
+    function pollSpace(id) {
+        _spJobId = id;
+        _spStop = pollJob(id, function (st, over) {
+            if (st.state === 'waiting') return;
+            if (!over) { renderSpaceProgress(st); return; }
+            _spJobId = '';
+            spClearJob();
             if (st.state === 'done') renderSpaceResult(st);
             else if (st.state === 'cancelled') renderSpaceCancelled();
             else renderSpaceError(st.message || T('scan failed'));
-        }).catch(function () {});
-    }
-
-    function stopSpacePoll() {
-        if (_spTimer) { clearInterval(_spTimer); _spTimer = null; }
-        _spJobId = '';
-        spClearJob();
+        });
     }
 
     function spHead(btnHtml) {
-        return '<div class="fv-sp-top"><div class="fv-sp-title">' + T('Space usage') + ' <span>\u00b7 ' + esc(baseName(_spPath || '/')) + '</span></div>' + btnHtml + '</div>';
+        return '<div class="fv-sp-top"><div class="fv-sp-title">' + E('Space usage') + ' <span>\u00b7 ' + esc(baseName(_spPath || '/')) + '</span></div>' + btnHtml + '</div>';
     }
 
     function spResume() {
@@ -2649,9 +2777,8 @@
             setFileTools(false, false);
 
             if (st.state === 'done') { spClearJob(); renderSpaceResult(st); return; }
-            _spJobId = j.id;
-            _spTimer = setInterval(pollSpace, 500);
             renderSpaceProgress(st);
+            pollSpace(j.id);
         }).catch(function () { spClearJob(); });
     }
 
@@ -2663,11 +2790,11 @@
     function renderSpaceProgress(st) {
         var tot = st.children_total || 0, done = st.children_done || 0;
         var pct = tot > 0 ? Math.min(100, Math.round(done / tot * 100)) : 0;
-        var line = T('Scanning') + '\u2026 ' + tf('%s of %s items', done, tot) + ' \u00b7 ' +
-                   tf('%s so far', fmtBytes(st.bytes || 0)) + ' \u00b7 ' + tf('%s files', (st.files || 0).toLocaleString()) +
-                   (st.current ? ' \u00b7 ' + tf('current: %s', esc(st.current)) : '');
+        var line = E('Scanning') + '\u2026 ' + E('{part} of {total} items', { part: done, total: tot }) + ' \u00b7 ' +
+                   E('{size} so far', { size: formatBytes(st.bytes || 0) }) + ' \u00b7 ' + E('{count} files', { count: (st.files || 0).toLocaleString() }) +
+                   (st.current ? ' \u00b7 ' + E('current: {name}', { name: st.current }) : '');
         _bodyEl.innerHTML = '<div class="fv-sppanel">' +
-            spHead('<button type="button" class="fv-btn fv-btn--danger" id="fv-sp-cancel"' + (_spCancelling ? ' disabled' : '') + '>' + (_spCancelling ? T('Cancelling') + '\u2026' : T('Cancel')) + '</button>') +
+            spHead('<button type="button" class="fv-btn fv-btn--danger" id="fv-sp-cancel"' + (_spCancelling ? ' disabled' : '') + '>' + (_spCancelling ? E('Cancelling') + '\u2026' : E('Cancel')) + '</button>') +
             '<div class="fv-sp-bar"><div class="fv-sp-fill" style="width:' + pct + '%"></div></div>' +
             '<div class="fv-sp-line">' + line + '</div></div>';
         var cb = _bodyEl.querySelector('#fv-sp-cancel');
@@ -2685,13 +2812,13 @@
         kids.forEach(function (c) { if ((c.bytes || 0) > max) max = c.bytes; });
 
         var html = '<div class="fv-sppanel">' +
-            spHead('<button type="button" class="fv-btn" id="fv-sp-rescan">' + T('Rescan') + '</button>') +
-            '<div class="fv-sp-note">' + T('Click a folder to open and analyse it. Hard linked files are counted once. Sizes are allocated space on disk.') + '</div>' +
-            '<div class="fv-sp-sum">' + tf('%s in %s files', '<b>' + fmtBytes(total) + '</b>', (st.files || 0).toLocaleString()) + ' \u00b7 ' + tf('scanned in %ss', (st.elapsed != null ? st.elapsed : '?')) +
-            ((st.skipped || 0) > 0 ? ' \u00b7 <span class="fv-sp-warn">' + tf('%s unreadable', st.skipped) + '</span>' : '') + '</div>';
+            spHead('<button type="button" class="fv-btn" id="fv-sp-rescan">' + E('Rescan') + '</button>') +
+            '<div class="fv-sp-note">' + E('Click a folder to open and analyse it. Hard linked files are counted once. Sizes are allocated space on disk.') + '</div>' +
+            '<div class="fv-sp-sum">' + H('{size} in {count} files', { size: '<b>' + formatBytes(total) + '</b>', count: (st.files || 0).toLocaleString() }) + ' \u00b7 ' + E('scanned in {seconds}s', { seconds: st.elapsed != null ? st.elapsed : '?' }) +
+            ((st.skipped || 0) > 0 ? ' \u00b7 <span class="fv-sp-warn">' + E('{count} unreadable', { count: st.skipped }) + '</span>' : '') + '</div>';
 
         if (!kids.length) {
-            html += '<div class="fv-sp-line">' + T('This folder is empty.') + '</div>';
+            html += '<div class="fv-sp-line">' + E('This folder is empty.') + '</div>';
         } else {
             html += '<div class="fv-sp-rows">';
             kids.forEach(function (c) {
@@ -2701,13 +2828,13 @@
                 var pctTxt = pct >= 1 ? Math.round(pct) + '%' : ((c.bytes || 0) > 0 ? '&lt;1%' : '0%');
                 var dim = others || (c.name && c.name.charAt(0) === '.');
                 var glyph = others ? '' : (c.is_dir ? RB_FOLDER_SVG : RB_FILE_SVG);
-                var label = others ? (T('Others') + ' \u00b7 ' + tf('%s items', c.others)) : esc(c.name);
+                var label = others ? (E('Others') + ' \u00b7 ' + E('{count} items', { count: c.others })) : esc(c.name);
                 html += '<div class="fv-sp-row' + (dim ? ' fv-sp-row--dim' : '') + (!others && c.is_dir ? ' fv-sp-row--dir' : '') + '"' +
                         (!others && c.is_dir ? ' data-dir="' + esc(c.name) + '"' : '') + '>' +
                         (w > 0 ? '<i class="fv-sp-rowfill" style="width:' + w + '%"></i>' : '') +
                         '<span class="fv-sp-glyph">' + glyph + '</span>' +
                         '<span class="fv-sp-name">' + label + '</span>' +
-                        '<span class="fv-sp-size">' + fmtBytes(c.bytes || 0) + '</span>' +
+                        '<span class="fv-sp-size">' + formatBytes(c.bytes || 0) + '</span>' +
                         '<span class="fv-sp-pct">' + pctTxt + '</span>' +
                         '</div>';
             });
@@ -2730,8 +2857,8 @@
 
     function renderSpaceCancelled() {
         _bodyEl.innerHTML = '<div class="fv-sppanel">' +
-            spHead('<button type="button" class="fv-btn" id="fv-sp-rescan">' + T('Rescan') + '</button>') +
-            '<div class="fv-sp-line">' + T('Scan cancelled.') + '</div></div>';
+            spHead('<button type="button" class="fv-btn" id="fv-sp-rescan">' + E('Rescan') + '</button>') +
+            '<div class="fv-sp-line">' + E('Scan cancelled.') + '</div></div>';
         spBindRescan();
     }
 
@@ -2743,13 +2870,12 @@
     var _searchMode = false;
     var _srRoot = '';
     var _srJobId = '';
-    var _srTimer = null;
+    var _srStop = null;
     var _srLast = null;
 
     function resetSearch() {
-        if (_srTimer) { clearInterval(_srTimer); _srTimer = null; }
-        if (_searchMode && _srJobId) postJson('job_cancel', { id: _srJobId });
-        _searchMode = false; _srJobId = '';
+        srStop();
+        _searchMode = false;
     }
 
     function enterSearchMode() {
@@ -2771,12 +2897,12 @@
         var last = (_srLast && _srLast.st) ? _srLast : null;
         _bodyEl.innerHTML =
             '<div class="fv-sppanel fv-srpanel">' +
-              '<div class="fv-sp-top"><div class="fv-sp-title">' + T('Search') + ' <span>\u00b7 ' + esc(baseName(_srRoot || '/')) + '</span></div></div>' +
+              '<div class="fv-sp-top"><div class="fv-sp-title">' + E('Search') + ' <span>\u00b7 ' + esc(baseName(_srRoot || '/')) + '</span></div></div>' +
               '<form class="fv-sr-form" id="fv-sr-form">' +
-                '<input type="text" class="fv-input" id="fv-sr-q" autocomplete="off" spellcheck="false" placeholder="' + T('part of a name, or a pattern like *.mkv') + '" value="' + esc(last ? last.q : '') + '">' +
-                '<button type="submit" class="fv-btn fv-btn--primary" id="fv-sr-go">' + T('Search') + '</button>' +
+                '<input type="text" class="fv-input" id="fv-sr-q" autocomplete="off" spellcheck="false" placeholder="' + E('part of a name, or a pattern like *.mkv') + '" value="' + esc(last ? last.q : '') + '">' +
+                '<button type="submit" class="fv-btn fv-btn--primary" id="fv-sr-go">' + E('Search') + '</button>' +
               '</form>' +
-              '<div class="fv-sp-note">' + T('Looks through every folder below this one. Case does not matter, and * and ? work as in the shell. Click a result to go to it.') + '</div>' +
+              '<div class="fv-sp-note">' + E('Looks through every folder below this one. Case does not matter, and * and ? work as in the shell. Click a result to go to it.') + '</div>' +
               '<div class="fv-sp-line" id="fv-sr-status"></div>' +
               '<div class="fv-sp-rows" id="fv-sr-rows"></div>' +
             '</div>';
@@ -2784,15 +2910,14 @@
         form.addEventListener('submit', function (e) { e.preventDefault(); startSearch(); });
         var inp = _bodyEl.querySelector('#fv-sr-q');
         inp.focus();
-        if (last) { srPaint(last.st, true, last.path !== _srRoot ? tf('Results from %s.', baseName(last.path)) + ' ' : ''); inp.select(); }
+        if (last) { srPaint(last.st, true, last.path !== _srRoot ? T('Results from {name}.', { name: baseName(last.path) }) + ' ' : ''); inp.select(); }
     }
 
     function startSearch() {
         var inp = _bodyEl.querySelector('#fv-sr-q');
         var q = inp ? inp.value.trim() : '';
         if (!q) { if (inp) inp.focus(); return; }
-        if (_srTimer) { clearInterval(_srTimer); _srTimer = null; }
-        if (_srJobId) { postJson('job_cancel', { id: _srJobId }); _srJobId = ''; }
+        srStop();
         var rows = _bodyEl.querySelector('#fv-sr-rows');
         if (rows) rows.innerHTML = '';
         srStatus(T('Starting') + '\u2026', false);
@@ -2800,29 +2925,23 @@
         postJson('search_start', { path: path, q: q }).then(function (d) {
             if (!_searchMode) return;
             if (!d || !d.ok) { srStatus((d && d.error) || T('Could not start.'), false, true); return; }
+            srStop();
             _srJobId = d.id;
             _srLast = { path: path, q: q, st: null };
-            _srTimer = setInterval(pollSearch, 500);
-            pollSearch();
+            _srStop = pollJob(d.id, function (st, over) {
+                if (st.state === 'waiting') return;
+                if (!over) { srPaint(st, false); return; }
+                _srJobId = '';
+                if (st.state === 'done') { _srLast.st = st; srPaint(st, true); }
+                else if (st.state === 'cancelled') srStatus(T('Search cancelled.'), false);
+                else srStatus(st.message || T('search failed'), false, true);
+            });
         });
     }
 
-    function pollSearch() {
-        if (!_searchMode || !_srJobId) return;
-        fetchJson('job_status', 'id=' + encodeURIComponent(_srJobId)).then(function (d) {
-            if (!_searchMode || !_srJobId) return;
-            var st = d && d.status;
-            if (!d || !d.ok || !st) { srStop(); srStatus((d && d.error) || T('job lost'), false, true); return; }
-            if (st.state === 'running' || st.state === 'queued') { srPaint(st, false); return; }
-            srStop();
-            if (st.state === 'done') { if (_srLast) _srLast.st = st; srPaint(st, true); }
-            else if (st.state === 'cancelled') srStatus(T('Search cancelled.'), false);
-            else srStatus(st.message || T('search failed'), false, true);
-        }).catch(function () {});
-    }
-
     function srStop() {
-        if (_srTimer) { clearInterval(_srTimer); _srTimer = null; }
+        if (_srStop) { _srStop(); _srStop = null; }
+        if (_srJobId) postJson('job_cancel', { id: _srJobId });
         _srJobId = '';
     }
 
@@ -2830,7 +2949,7 @@
         var el = _bodyEl.querySelector('#fv-sr-status');
         if (!el) return;
         el.className = 'fv-sp-line' + (warn ? ' fv-sp-warn' : '');
-        el.innerHTML = esc(text) + (cancel ? ' <button type="button" class="fv-btn fv-btn--danger fv-sr-cancel" id="fv-sr-cancel">' + T('Cancel') + '</button>' : '');
+        el.innerHTML = esc(text) + (cancel ? ' <button type="button" class="fv-btn fv-btn--danger fv-sr-cancel" id="fv-sr-cancel">' + E('Cancel') + '</button>' : '');
         var cb = el.querySelector('#fv-sr-cancel');
         if (cb) cb.addEventListener('click', function () {
             cb.disabled = true; cb.textContent = T('Cancelling') + '\u2026';
@@ -2842,14 +2961,14 @@
         if (!st) return;
         var found = st.found || 0, scanned = (st.scanned || 0).toLocaleString();
         if (done) {
-            var msg = (prefix || '') + (found === 1 ? T('1 match') : tf('%s matches', found.toLocaleString())) + ' \u00b7 ' + tf('%s entries looked at', scanned) +
-                      (st.elapsed != null ? ' \u00b7 ' + tf('%ss', st.elapsed) : '') +
-                      (st.capped ? ' \u00b7 ' + tf('only the first %s are shown, narrow the search', found.toLocaleString()) : '') +
-                      ((st.skipped || 0) > 0 ? ' \u00b7 ' + tf('%s unreadable', st.skipped) : '');
+            var msg = (prefix || '') + (found === 1 ? T('1 match') : T('{count} matches', { count: found.toLocaleString() })) + ' \u00b7 ' + T('{count} entries looked at', { count: scanned }) +
+                      (st.elapsed != null ? ' \u00b7 ' + T('{seconds}s', { seconds: st.elapsed }) : '') +
+                      (st.capped ? ' \u00b7 ' + T('only the first {count} are shown, narrow the search', { count: found.toLocaleString() }) : '') +
+                      ((st.skipped || 0) > 0 ? ' \u00b7 ' + T('{count} unreadable', { count: st.skipped }) : '');
             srStatus(msg, false, !!st.capped);
         } else {
-            srStatus(T('Searching') + '\u2026 ' + tf('%s entries', scanned) + ' \u00b7 ' + tf('%s matches', found) +
-                     (st.current ? ' \u00b7 ' + tf('in %s', st.current) : ''), true);
+            srStatus(T('Searching') + '\u2026 ' + T('{count} entries', { count: scanned }) + ' \u00b7 ' + T('{count} matches', { count: found }) +
+                     (st.current ? ' \u00b7 ' + T('in {name}', { name: st.current }) : ''), true);
         }
         var box = _bodyEl.querySelector('#fv-sr-rows');
         if (!box) return;
@@ -2869,17 +2988,12 @@
                       '<span class="fv-sr-date">' + (m.mtime ? fmtDate(m.mtime) : '') + '</span>' +
                     '</div>';
         }
-        if (done && !list.length) html = '<div class="fv-sp-line">' + T('Nothing matched.') + '</div>';
+        if (done && !list.length) html = '<div class="fv-sp-line">' + E('Nothing matched.') + '</div>';
         box.innerHTML = html;
     }
 
     function openFound(path, isDir) {
-        if (isDir) { loadDir(path); return; }
-        var parent = path.slice(0, path.lastIndexOf('/')) || '/';
-        loadDir(parent).then(function () {
-            var row = findRow(path);
-            if (row) { openFile(row); if (row.scrollIntoView) row.scrollIntoView({ block: 'nearest' }); }
-        });
+        if (isDir) loadDir(path); else openInFolder(path);
     }
 
     var _recycleMode = false;
@@ -2896,10 +3010,10 @@
         if (!ts) return '';
         var s = Math.floor(Date.now() / 1000) - ts;
         if (s < 60) return T('just now');
-        var m = Math.floor(s / 60); if (m < 60) return m === 1 ? tf('%s minute ago', m) : tf('%s minutes ago', m);
-        var h = Math.floor(m / 60); if (h < 24) return h === 1 ? tf('%s hour ago', h) : tf('%s hours ago', h);
+        var m = Math.floor(s / 60); if (m < 60) return m === 1 ? T('1 minute ago') : T('{count} minutes ago', { count: m });
+        var h = Math.floor(m / 60); if (h < 24) return h === 1 ? T('1 hour ago') : T('{count} hours ago', { count: h });
         var d = Math.floor(h / 24); if (d === 1) return T('yesterday');
-        if (d < 30) return tf('%s days ago', d);
+        if (d < 30) return T('{count} days ago', { count: d });
         return new Date(ts * 1000).toLocaleDateString();
     }
 
@@ -2914,15 +3028,19 @@
     function enterRecycleModeNow() {
         resetPaneModes();
         _recycleMode = true;
-        _rbScope = rbShareOk() ? 'share' : 'all';
         if (_pvEl) _pvEl.classList.add('fv-preview--active');
         renderPathCrumbs(null);
         _selectedFile = null; _previewFile = null;
         markActive(null);
         if (_pvToolsEl) _pvToolsEl.innerHTML = '';
         setFileTools(false, false);
-        _bodyEl.innerHTML = '<div class="fv-rbpanel"><div class="fv-rb-loading">' + T('Loading the recycle bin') + '\u2026</div></div>';
-        postJson('recycle_purge', { mode: 'expired', scope: 'all' }).then(loadRecycle, loadRecycle);
+        _bodyEl.innerHTML = '<div class="fv-rbpanel"><div class="fv-rb-loading">' + E('Loading the recycle bin') + '\u2026</div></div>';
+        openBin(rbShareOk() ? 'share' : 'all');
+    }
+
+    function openBin(scope) {
+        _rbScope = scope;
+        postJson('recycle_purge', { mode: 'expired', scope: scope, path: _currentPath || '' }).then(loadRecycle);
     }
 
     function loadRecycle() {
@@ -2931,7 +3049,7 @@
         if (_rbScope === 'share') extra += '&path=' + encodeURIComponent(_currentPath || '');
         fetchJson('recycle_list', extra).then(function (d) {
             if (!_recycleMode) return;
-            if (!d || !d.ok) { renderRecycleError((d && d.error) || 'failed'); return; }
+            if (!d || !d.ok) { renderRecycleError((d && d.error) || T('failed')); return; }
             renderRecycle(d);
         }).catch(function () {
             if (_recycleMode) renderRecycleError(T('network error'));
@@ -2941,14 +3059,14 @@
     function renderRecycleError(msg) {
         _bodyEl.innerHTML =
             '<div class="fv-rbpanel"><div class="fv-rb-empty">' + RB_TRASH_SVG +
-            '<div class="h">' + T('Recycle Bin unavailable') + '</div><div class="s">' + esc(msg) + '</div></div></div>';
+            '<div class="h">' + E('Recycle Bin unavailable') + '</div><div class="s">' + esc(msg) + '</div></div></div>';
     }
 
     function rbAfterChange() {
         loadDir(_currentPath);
         _recycleMode = true;
         if (_pvEl) _pvEl.classList.add('fv-preview--active');
-        _bodyEl.innerHTML = '<div class="fv-rbpanel"><div class="fv-rb-loading">' + T('Working') + '\u2026</div></div>';
+        _bodyEl.innerHTML = '<div class="fv-rbpanel"><div class="fv-rb-loading">' + E('Working') + '\u2026</div></div>';
         loadRecycle();
     }
 
@@ -2959,24 +3077,24 @@
         var never = (days === 'never');
 
         var html = '<div class="fv-rbpanel">' +
-            '<div class="fv-rb-top"><div class="fv-rb-title">' + T('Recycle Bin') + '</div>' +
+            '<div class="fv-rb-top"><div class="fv-rb-title">' + E('Recycle Bin') + '</div>' +
               '<div class="fv-rb-seg">' +
-                '<button type="button" class="fv-rb-segbtn' + (_rbScope === 'share' ? ' fv-rb-segbtn--on' : '') + '" id="fv-rb-share"' + (canShare ? '' : ' disabled') + '>' + T('This share') + '</button>' +
-                '<button type="button" class="fv-rb-segbtn' + (_rbScope === 'all' ? ' fv-rb-segbtn--on' : '') + '" id="fv-rb-all">' + T('All shares') + '</button>' +
+                '<button type="button" class="fv-rb-segbtn' + (_rbScope === 'share' ? ' fv-rb-segbtn--on' : '') + '" id="fv-rb-share"' + (canShare ? '' : ' disabled') + '>' + E('This share') + '</button>' +
+                '<button type="button" class="fv-rb-segbtn' + (_rbScope === 'all' ? ' fv-rb-segbtn--on' : '') + '" id="fv-rb-all">' + E('All shares') + '</button>' +
               '</div></div>';
         if (d.enabled === false) {
-            html += '<div class="fv-rb-note">' + T('The recycle bin is turned off in Settings. New deletes are permanent, items below can still be restored.') + '</div>';
+            html += '<div class="fv-rb-note">' + E('The recycle bin is turned off in Settings. New deletes are permanent, items below can still be restored.') + '</div>';
         }
         html += '<div class="fv-rb-policy">' + (never
-            ? T('Items are kept until you empty the bin yourself.')
-            : tf('Items older than %s days are emptied automatically.', days)) + '</div>';
+            ? E('Items are kept until you empty the bin yourself.')
+            : E('Items older than {days} days are emptied automatically.', { days: days })) + '</div>';
 
         if (!evs.length) {
             html += '<div class="fv-rb-empty">' + RB_TRASH_SVG +
-                    '<div class="h">' + T('Recycle Bin is empty') + '</div>' +
+                    '<div class="h">' + E('Recycle Bin is empty') + '</div>' +
                     '<div class="s">' + (never
-                        ? T('Deleted items appear here until you empty the bin.')
-                        : tf('Deleted items appear here for %s days.', days)) + '</div></div>';
+                        ? E('Deleted items appear here until you empty the bin.')
+                        : E('Deleted items appear here for {days} days.', { days: days })) + '</div></div>';
         } else {
             var totalSize = 0, anyPartial = false;
             html += '<div class="fv-rb-list">';
@@ -2985,11 +3103,11 @@
                 if (ev.size_partial) anyPartial = true;
                 var chip = ev.count > 1 ? esc(String(ev.count)) : (ev.kind === 'dir' ? RB_FOLDER_SVG : RB_FILE_SVG);
                 var names = (ev.names || []).map(esc).join(', ');
-                if (ev.count > (ev.names || []).length) names += ' ' + tf('+%s more', ev.count - ev.names.length);
-                var cnt = ev.count === 1 ? (ev.kind === 'dir' ? T('1 folder') : T('1 item')) : tf('%s items', ev.count);
+                if (ev.count > (ev.names || []).length) names += ' ' + E('+{count} more', { count: ev.count - ev.names.length });
+                var cnt = ev.count === 1 ? (ev.kind === 'dir' ? E('1 folder') : E('1 item')) : E('{count} items', { count: ev.count });
                 var sub = esc(ev.share || '') + ' \u00b7 ' + esc(relTime(ev.deleted_at)) + ' \u00b7 ' + cnt;
-                if (!ev.size_partial && ev.size > 0) sub += ' \u00b7 ' + fmtBytes(ev.size);
-                if (ev.foreign) sub += ' \u00b7 <span class="fv-rb-foreign">' + tf('deleted from %s, cannot be restored here', esc(baseName(ev.foreign))) + '</span>';
+                if (!ev.size_partial && ev.size > 0) sub += ' \u00b7 ' + formatBytes(ev.size);
+                if (ev.foreign) sub += ' \u00b7 <span class="fv-rb-foreign">' + E('deleted from {name}, cannot be restored here', { name: baseName(ev.foreign) }) + '</span>';
                 html += '<div class="fv-rb-ev">' +
                           '<div class="fv-rb-chip' + (ev.count > 1 ? ' fv-rb-chip--n' : '') + '">' + chip + '</div>' +
                           '<div class="fv-rb-main">' +
@@ -2997,17 +3115,17 @@
                             '<div class="fv-rb-sub">' + sub + '</div>' +
                           '</div>' +
                           '<div class="fv-rb-act">' +
-                            (ev.foreign ? '' : '<button type="button" class="fv-btn" data-rb="restore" data-i="' + i + '">' + T('Restore') + '</button>') +
-                            '<button type="button" class="fv-btn fv-btn--danger" data-rb="purge" data-i="' + i + '">' + T('Delete forever') + '</button>' +
+                            (ev.foreign ? '' : '<button type="button" class="fv-btn" data-rb="restore" data-i="' + i + '">' + E('Restore') + '</button>') +
+                            '<button type="button" class="fv-btn fv-btn--danger" data-rb="purge" data-i="' + i + '">' + E('Delete forever') + '</button>' +
                           '</div>' +
                         '</div>';
             });
             html += '</div>';
-            if (d.truncated) html += '<div class="fv-rb-note">' + T('Showing the newest 500 events only.') + '</div>';
+            if (d.truncated) html += '<div class="fv-rb-note">' + E('Showing the newest 500 events only.') + '</div>';
             html += '<div class="fv-rb-foot">' +
-                      '<div class="fv-rb-cnt">' + (evs.length === 1 ? tf('%s event', 1) : tf('%s events', evs.length)) +
-                        (totalSize > 0 ? ' \u00b7 ' + fmtBytes(totalSize) + (anyPartial ? '+' : '') : '') + '</div>' +
-                      '<button type="button" class="fv-btn fv-btn--danger" id="fv-rb-empty">' + T('Empty Recycle Bin') + '</button>' +
+                      '<div class="fv-rb-cnt">' + (evs.length === 1 ? E('1 event') : E('{count} events', { count: evs.length })) +
+                        (totalSize > 0 ? ' \u00b7 ' + formatBytes(totalSize) + (anyPartial ? '+' : '') : '') + '</div>' +
+                      '<button type="button" class="fv-btn fv-btn--danger" id="fv-rb-empty">' + E('Empty Recycle Bin') + '</button>' +
                     '</div>';
         }
         html += '</div>';
@@ -3017,8 +3135,8 @@
         panel.addEventListener('click', function (e) {
             var b = e.target && e.target.closest ? e.target.closest('button') : null;
             if (!b || b.disabled) return;
-            if (b.id === 'fv-rb-share') { if (_rbScope !== 'share') { _rbScope = 'share'; loadRecycle(); } return; }
-            if (b.id === 'fv-rb-all')   { if (_rbScope !== 'all')   { _rbScope = 'all';   loadRecycle(); } return; }
+            if (b.id === 'fv-rb-share') { if (_rbScope !== 'share') openBin('share'); return; }
+            if (b.id === 'fv-rb-all')   { if (_rbScope !== 'all')   openBin('all');   return; }
             if (b.id === 'fv-rb-empty') { rbConfirmEmpty(evs.length); return; }
             var act = b.getAttribute('data-rb');
             if (!act) return;
@@ -3029,7 +3147,7 @@
     }
 
     function rbEventLabel(ev) {
-        return ev.count === 1 ? esc((ev.names && ev.names[0]) || T('1 item')) : tf('%s items', ev.count);
+        return ev.count === 1 ? esc((ev.names && ev.names[0]) || T('1 item')) : E('{count} items', { count: ev.count });
     }
 
     function rbRestore(ev, btn) {
@@ -3040,7 +3158,7 @@
             if (!d || !d.ok) {
                 noteModal(T('Restore'), '<p class="fv-confirm">' + esc((d && d.error) || T('Restore failed.')) + '</p>');
             } else if (d.failed && d.failed.length) {
-                noteModal(T('Restore'), '<p class="fv-confirm">' + T('Some items were not restored:') + '</p>' +
+                noteModal(T('Restore'), '<p class="fv-confirm">' + E('Some items were not restored:') + '</p>' +
                     '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + d.failed.map(esc).join('<br>') + '</p>');
             }
         });
@@ -3048,81 +3166,82 @@
 
     function rbConfirmPurge(ev) {
         modalOpen(T('Delete forever'),
-            '<p class="fv-confirm">' + tf('Permanently delete %s from the Recycle Bin? This cannot be undone.', '<b>' + rbEventLabel(ev) + '</b>') + '</p>' +
+            '<p class="fv-confirm">' + H('Permanently delete {what} from the Recycle Bin? This cannot be undone.', { what: '<b>' + rbEventLabel(ev) + '</b>' }) + '</p>' +
             '<div class="fv-modal__err" style="display:none"></div>',
             T('Delete forever'), 'fv-btn--danger', function (ov) {
                 modalBusy(ov, true);
-                postJson('recycle_purge', { mode: 'event', event: ev.event }).then(function (d) {
-                    modalClose();
-                    rbAfterChange();
-                    if (!d || !d.ok) noteModal(T('Delete forever'), '<p class="fv-confirm">' + esc((d && d.error) || T('Purge failed.')) + '</p>');
-                });
+                postJson('recycle_purge', { mode: 'event', event: ev.event }).then(function (d) { rbPurging(ov, T('Delete forever'), d); });
             });
     }
 
+    function rbPurging(ov, title, d) {
+        if (!d.ok) { modalFail(ov, title, d.error || T('Purge failed.')); return; }
+        openProgress('delete', d.job, ov, function () { if (_recycleMode) rbAfterChange(); else reloadList(true); });
+    }
+
     function rbConfirmEmpty(n) {
-        var where = _rbScope === 'share' ? T('this share') : T('all shares');
+        var what = { what: '<b>' + (n === 1 ? E('1 event') : E('{count} events', { count: n })) + '</b>' };
         modalOpen(T('Empty Recycle Bin'),
-            '<p class="fv-confirm">' + tf('Permanently delete %s from the Recycle Bin of %s? This cannot be undone.', '<b>' + (n === 1 ? tf('%s event', 1) : tf('%s events', n)) + '</b>', where) + '</p>' +
+            '<p class="fv-confirm">' + (_rbScope === 'share' ? H('Permanently delete {what} from the Recycle Bin of this share? This cannot be undone.', what)
+                                                             : H('Permanently delete {what} from the Recycle Bin of all shares? This cannot be undone.', what)) + '</p>' +
             '<div class="fv-modal__err" style="display:none"></div>',
             T('Empty'), 'fv-btn--danger', function (ov) {
                 modalBusy(ov, true);
                 var p = { mode: 'all', scope: _rbScope };
                 if (_rbScope === 'share') p.path = _currentPath || '';
-                postJson('recycle_purge', p).then(function (d) {
-                    modalClose();
-                    rbAfterChange();
-                    if (!d || !d.ok) noteModal(T('Empty Recycle Bin'), '<p class="fv-confirm">' + esc((d && d.error) || T('Purge failed.')) + '</p>');
-                });
+                postJson('recycle_purge', p).then(function (d) { rbPurging(ov, T('Empty Recycle Bin'), d); });
             });
     }
 
     var UP_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
 
-    function fmtBytes(n) {
-        n = Number(n) || 0;
-        var u = ['B','KB','MB','GB','TB'], i = 0;
-        while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-        return (i === 0 ? n : n.toFixed(1)) + ' ' + u[i];
-    }
-
     function beginCopyMove(op) {
         var paths = selectedPaths();
-        if (paths.length) openDestPicker(op, paths);
+        if (!paths.length) return;
+        if (op === 'move') beforeTouching(paths, function () { openDestPicker(op, paths); });
+        else openDestPicker(op, paths);
     }
 
     function openDestPicker(op, paths) {
-        var label = (op === 'move' ? T('Move') : T('Copy'));
+        var move = op === 'move', many = paths.length > 1, n = { count: paths.length };
+        var title = move ? (many ? T('Move {count} items to', n) : T('Move 1 item to'))
+                         : (many ? T('Copy {count} items to', n) : T('Copy 1 item to'));
         var cur = '', parent = null;
         var inner =
             '<div class="fv-pick">' +
-              '<div class="fv-pick-bar"><button type="button" class="fv-pick-up" id="fv-pick-up" title="' + T('Up one folder') + '">' + UP_SVG + '</button>' +
+              '<div class="fv-pick-bar"><button type="button" class="fv-pick-up" id="fv-pick-up" title="' + E('Up one folder') + '">' + UP_SVG + '</button>' +
                 '<span class="fv-pick-path" id="fv-pick-path"></span></div>' +
               '<div class="fv-pick-list" id="fv-pick-list"></div>' +
-              '<label class="fv-field"><span>' + T('If a name exists') + '</span>' +
-                '<select class="fv-input" id="fv-pick-conf"><option value="rename">' + T('Keep both') + '</option><option value="overwrite">' + T('Overwrite') + '</option><option value="skip">' + T('Skip') + '</option></select>' +
+              '<label class="fv-field"><span>' + E('If a name exists') + '</span>' +
+                '<select class="fv-input" id="fv-pick-conf"><option value="rename">' + E('Keep both') + '</option><option value="overwrite">' + E('Overwrite') + '</option><option value="skip">' + E('Skip') + '</option></select>' +
               '</label>' +
             '</div><div class="fv-modal__err" style="display:none"></div>';
 
-        var ov = modalOpen((paths.length > 1 ? tf('%s %s items to', label, paths.length) : tf('%s 1 item to', label)), inner,
-            tf('%s here', label), 'fv-btn--primary', function (ov) {
-                if (!cur) return;
-                modalBusy(ov, true);
-                startCopyMove(op, paths, cur, ov.querySelector('#fv-pick-conf').value, false, ov);
-            });
+        var ov = modalOpen(title, inner, move ? T('Move here') : T('Copy here'), 'fv-btn--primary', function (ov) {
+            if (!cur) return;
+            modalBusy(ov, true);
+            startCopyMove(op, paths, cur, ov.querySelector('#fv-pick-conf').value, false, ov);
+        });
 
         function render(d) {
             cur = d.path; parent = d.parent || null;
             ov.querySelector('#fv-pick-path').textContent = d.path || '/';
             ov.querySelector('#fv-pick-up').disabled = (parent === null);
-            var dirs = (d.entries || []).filter(function (e) { return e.is_dir; });
+            var dirs = d.entries || [];
             ov.querySelector('#fv-pick-list').innerHTML = dirs.length
-                ? dirs.map(function (e) { return '<button type="button" class="fv-pick-row" data-p="' + esc(e.path) + '"><span class="fv-pick-ico">' + FOLDER_SVG + '</span>' + esc(e.name) + '</button>'; }).join('')
-                : '<div class="fv-pick-empty">' + T('No subfolders here') + '</div>';
+                ? dirs.map(function (e) { return '<button type="button" class="fv-pick-row" data-p="' + esc(e.path) + '"><span class="fv-pick-ico">' + FOLDER_SVG + '</span>' + esc(e.name) + '</button>'; }).join('') +
+                  (d.truncated ? '<div class="fv-pick-empty">' + E('{part} of {total} items', { part: dirs.length, total: d.matches }) + '</div>' : '')
+                : '<div class="fv-pick-empty">' + E('No subfolders here') + '</div>';
         }
+        var seq = 0;
         function load(p) {
-            fetchJson('list', 'path=' + encodeURIComponent(p || '')).then(function (d) {
+            var mine = ++seq;
+            modalBusy(ov, true);
+            fetchJson('list', 'dirs=1&sort=name&dir=asc&path=' + encodeURIComponent(p || '')).catch(function () { return null; }).then(function (d) {
+                if (mine !== seq) return;
+                modalBusy(ov, false);
                 if (!d || !d.ok) { modalError(ov, (d && d.error) || T('Cannot open folder.')); return; }
+                modalError(ov, '');
                 render(d);
             });
         }
@@ -3138,116 +3257,127 @@
         var body = { sources: JSON.stringify(paths), dest: dest, conflict: conflict };
         if (confirm) body.confirm = 1;
         postJson(op, body).then(function (d) {
-            if (d && d.warn && !confirm) { confirmCrossMount(op, paths, dest, conflict, d.message); return; }
-            if (!d || !d.ok) {
-                var msg = (d && d.error) || T('Could not start.');
-                if (ov) { modalError(ov, msg); modalBusy(ov, false); }
-                else noteModal(op === 'move' ? T('Move') : T('Copy'), '<p class="fv-confirm">' + esc(msg) + '</p>');
-                return;
-            }
+            if (d.warn && !confirm) { confirmCrossMount(op, paths, dest, conflict, d.message); return; }
+            if (!d.ok) { modalFail(ov, op === 'move' ? T('Move') : T('Copy'), d.error || T('Could not start.')); return; }
             openProgress(op, d.job);
         });
     }
 
     function confirmCrossMount(op, paths, dest, conflict, message) {
-        modalOpen(T('Are you sure?'), '<p class="fv-confirm">' + esc(message || T('This may be risky.')) + '</p>',
+        modalOpen(T('Are you sure?'), '<p class="fv-confirm">' + esc(message || T('This may be risky.')) + '</p>' +
+            '<div class="fv-modal__err" style="display:none"></div>',
             (op === 'move' ? T('Move anyway') : T('Copy anyway')), 'fv-btn--danger',
             function (ov) { modalBusy(ov, true); startCopyMove(op, paths, dest, conflict, true, ov); });
     }
 
-    function openProgress(op, jobId) {
-        var verb = { move: T('Moving'), copy: T('Copying'), extract: T('Extracting'), compress: T('Compressing') }[op];
-        var act  = { move: T('moving %s'), copy: T('copying %s'), extract: T('extracting %s'), compress: T('packing %s') }[op];
-        var doneMsg = { move: [T('Done. 1 item moved.'), T('Done. %s items moved.')],
-                        copy: [T('Done. 1 item copied.'), T('Done. %s items copied.')],
-                        extract: [T('Done. 1 item extracted.'), T('Done. %s items extracted.')],
-                        compress: [T('Done. 1 file packed.'), T('Done. %s files packed.')] }[op];
+    function failedHtml(title, list) {
+        return '<p class="fv-confirm">' + esc(title) + '</p><p class="fv-confirm" style="color:var(--fv-warn-text)">' + list.map(esc).join('<br>') + '</p>';
+    }
+
+    function openProgress(op, jobId, asked, after) {
+        var perms = ['chmod', 'chown', 'newperms'].indexOf(op) >= 0, byItems = perms || op === 'delete', kind = perms ? 'perms' : op;
+        var verb = { move: T('Moving'), copy: T('Copying'), extract: T('Extracting'), compress: T('Compressing'), delete: T('Deleting'),
+                     chmod: T('Changing permissions'), chown: T('Changing owner'), newperms: T('Applying Unraid defaults') }[op];
+        var act  = { move: T('moving {name}'), copy: T('copying {name}'), extract: T('extracting {name}'), compress: T('packing {name}'), delete: T('deleting {name}'),
+                     perms: T('changing {name}') }[kind];
+        var doneMsg = { move: [T('Done. 1 item moved.'), T('Done. {count} items moved.')],
+                        copy: [T('Done. 1 item copied.'), T('Done. {count} items copied.')],
+                        extract: [T('Done. 1 item extracted.'), T('Done. {count} items extracted.')],
+                        compress: [T('Done. 1 file packed.'), T('Done. {count} files packed.')],
+                        delete: [T('Done. 1 item deleted.'), T('Done. {count} items deleted.')],
+                        perms: [T('Done. 1 item changed.'), T('Done. {count} items changed.')] }[kind];
         var cancelMsg = { move: T('Cancelled. Items already moved are in place.'),
                           copy: T('Cancelled. Items already copied are in place.'),
                           extract: T('Cancelled. What had come out was removed again.'),
-                          compress: T('Cancelled. The archive was removed again.') }[op];
+                          compress: T('Cancelled. The archive was removed again.'),
+                          delete: T('Cancelled. What was already deleted is gone.'),
+                          perms: T('Cancelled. What was already changed stays changed.') }[kind];
         var inner =
             '<div class="fv-prog">' +
               '<div class="fv-prog-bar"><div class="fv-prog-fill" id="fv-prog-fill"></div></div>' +
               '<div class="fv-prog-row"><span id="fv-prog-pct">0%</span><span id="fv-prog-bytes"></span></div>' +
               '<div class="fv-prog-row fv-prog-sub"><span id="fv-prog-count"></span><span id="fv-prog-eta"></span></div>' +
-              '<div class="fv-prog-cur" id="fv-prog-cur">' + T('starting') + '…</div>' +
+              '<div class="fv-prog-cur" id="fv-prog-cur">' + E('starting') + '…</div>' +
             '</div>';
-        var done = false, timer = null, t0 = Date.now();
-        var ov = modalOpen(verb, inner, T('Cancel'), 'fv-btn--danger', function (ov) {
-            if (done) { modalClose(); return; }
-            var btn = ov.querySelector('.fv-modal__ok');
-            if (btn) { btn.disabled = true; btn.textContent = T('Cancelling') + '…'; }
-            postJson('job_cancel', { id: jobId });
-        }, true);
+        var done = false, ov = null, last = null, t0 = Date.now();
+        function show() {
+            ov = modalOpen(verb, inner, T('Cancel'), 'fv-btn--danger', function (ov) {
+                if (done) { modalClose(); return; }
+                var btn = ov.querySelector('.fv-modal__ok');
+                btn.disabled = true; btn.textContent = T('Cancelling') + '…';
+                postJson('job_cancel', { id: jobId });
+            }, true);
+            if (last) paint(last);
+        }
+        if (byItems) setTimeout(function () { if (!done && (!_modal || _modal === asked)) show(); }, 500);
+        else show();
 
         function paint(st) {
-            var bt = Number(st.bytes_total) || 0, bd = Number(st.bytes_done) || 0;
-            var known = bt > 0 || st.state === 'done';
-            var pct = bt > 0 ? Math.min(100, Math.round(bd / bt * 100)) : (st.state === 'done' ? 100 : 0);
+            if (st.state === 'waiting') { ov.querySelector('#fv-prog-cur').textContent = T('no answer from the server, trying again') + '…'; return; }
+            var bt = Number(byItems ? st.items_total : st.bytes_total) || 0, bd = Number(byItems ? st.items_done : st.bytes_done) || 0;
+            var known = bt > 0;
+            var pct = known ? Math.min(100, Math.round(bd / bt * 100)) : 0;
             var fill = ov.querySelector('#fv-prog-fill');
+            if (known && fill.classList.contains('fv-prog-fill--busy')) { fill.style.width = '0'; fill.getBoundingClientRect(); }
             fill.style.width = known ? pct + '%' : '100%';
             fill.classList.toggle('fv-prog-fill--busy', !known);
             ov.querySelector('#fv-prog-pct').textContent = known ? pct + '%' : '';
-            ov.querySelector('#fv-prog-bytes').textContent = known ? tf('%s of %s', fmtBytes(bd), fmtBytes(bt)) : fmtBytes(bd);
-            ov.querySelector('#fv-prog-count').textContent = st.items_total > 0 ? tf('%s of %s items', st.items_done || 0, st.items_total) : tf('%s items', st.items_done || 0);
-            ov.querySelector('#fv-prog-cur').textContent = st.current ? act.replace('%s', st.current) : '…';
+            ov.querySelector('#fv-prog-bytes').textContent = byItems ? '' : (known ? T('{part} of {total}', { part: formatBytes(bd), total: formatBytes(bt) }) : formatBytes(bd));
+            var n = st.items_done || st.counted || 0;
+            ov.querySelector('#fv-prog-count').textContent = st.items_total > 0 ? T('{part} of {total} items', { part: st.items_done || 0, total: st.items_total })
+                : (n === 1 ? T('1 item') : T('{count} items', { count: n }));
+            ov.querySelector('#fv-prog-cur').textContent = st.current ? T(act, { name: st.current }) : (st.counted ? T('measuring') : '') + '…';
             var el = (Date.now() - t0) / 1000, eta = '';
             if (bd > 0 && bt > bd && el > 1) {
                 var rem = Math.round((bt - bd) / (bd / el));
-                eta = rem > 90 ? tf('~%sm left', Math.round(rem / 60)) : tf('~%ss left', rem);
+                eta = rem > 90 ? T('~{minutes}m left', { minutes: Math.round(rem / 60) }) : T('~{seconds}s left', { seconds: rem });
             }
             ov.querySelector('#fv-prog-eta').textContent = eta;
         }
         function finish(st) {
-            done = true; if (timer) { clearInterval(timer); timer = null; }
-            var fails = (st && st.failed) || [], msg;
-            if (st && st.state === 'cancelled') msg = cancelMsg;
-            else if (st && st.state === 'error') msg = T('Something went wrong.') + ' ' + ((st && st.message) || '') + (op === 'extract' || op === 'compress' ? ' ' + T('Nothing was left behind.') : '');
+            done = true;
+            var fails = st.failed || [], msg;
+            if (st.failed_more) fails = fails.concat(T('and {count} more', { count: st.failed_more }));
+            if (st.state === 'cancelled') msg = cancelMsg;
+            else if (st.state === 'error') msg = T('Something went wrong.') + ' ' + (st.message || '') + (op === 'extract' || op === 'compress' ? ' ' + T('Nothing was left behind.') : '');
             else {
                 var n = st.items_done || 0;
-                msg = n === 1 ? doneMsg[0] : doneMsg[1].replace('%s', n);
+                msg = n === 1 ? doneMsg[0] : T(doneMsg[1], { count: n });
                 var sk = Number(st.skipped) || 0;
                 if (sk) msg += ' ' + (op === 'compress'
-                    ? (sk === 1 ? T('1 link was left out.') : tf('%s links were left out.', sk))
-                    : (sk === 1 ? T('1 link or special entry was left out.') : tf('%s links or special entries were left out.', sk)));
-                if ((op === 'compress' || op === 'extract') && st.name) msg += ' ' + tf('Saved as %s.', st.name);
+                    ? (sk === 1 ? T('1 link was left out.') : T('{count} links were left out.', { count: sk }))
+                    : (sk === 1 ? T('1 link or special entry was left out.') : T('{count} links or special entries were left out.', { count: sk })));
+                if ((op === 'compress' || op === 'extract') && st.name) msg += ' ' + T('Saved as {name}.', { name: st.name });
             }
-            var extra = fails.length ? '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + T('Skipped:') + '<br>' + fails.map(esc).join('<br>') + '</p>' : '';
-            var b = ov.querySelector('.fv-modal__body'); if (b) b.innerHTML = '<p class="fv-confirm">' + esc(msg) + '</p>' + extra;
-            var btn = ov.querySelector('.fv-modal__ok');
-            if (btn) { btn.disabled = false; btn.textContent = T('Close'); btn.className = 'fv-btn fv-btn--primary fv-modal__ok'; }
-            loadDir(_currentPath);
+            var html = '<p class="fv-confirm">' + esc(msg) + '</p>';
+            if (st.cut) html += '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + E('The archive has no end mark, so it may have been cut short. Check that nothing is missing.') + '</p>';
+            if (fails.length) html += failedHtml(perms ? T('Some items were not changed:') : op === 'delete' ? T('Some items were not deleted:') : T('Skipped:'), fails);
+
+            var watched = ov ? _modal === ov : _modal === asked;
+            if (ov && watched) {
+                ov.querySelector('.fv-modal__body').innerHTML = html;
+                var btn = ov.querySelector('.fv-modal__ok');
+                btn.disabled = false; btn.textContent = T('Close'); btn.className = 'fv-btn fv-btn--primary fv-modal__ok';
+            } else {
+                if (watched) modalClose();
+                if ((fails.length || st.state === 'error') && !_modal) noteModal(verb, html);
+            }
+            if (after) after(); else if (watched) refreshAfter(null); else reloadList(true);
         }
-        function poll() {
-            fetchJson('job_status', 'id=' + encodeURIComponent(jobId)).then(function (d) {
-                if (!d || !d.ok) return;
-                var st = d.status || {};
-                try { paint(st); } catch (e) {}
-                if (st.state === 'done' || st.state === 'cancelled' || st.state === 'error') finish(st);
-            });
-        }
-        timer = setInterval(poll, 1000);
-        poll();
+        pollJob(jobId, function (st, over) {
+            if (over) { finish(st); return; }
+            last = st;
+            if (ov) paint(st);
+        });
     }
 
-    function applyToEach(action, paths, paramsFor, label) {
-        var failed = [];
-        (function next(i) {
-            if (i >= paths.length) {
-                modalClose();
-                refreshRows(paths);
-                if (failed.length) {
-                    noteModal(label, '<p class="fv-confirm">' + T('Some items were not changed:') + '</p>' +
-                        '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + failed.map(esc).join('<br>') + '</p>');
-                }
-                return;
-            }
-            postJson(action, paramsFor(paths[i])).then(function (d) {
-                if (!d || !d.ok) failed.push(baseName(paths[i]) + ' - ' + ((d && d.error) || 'failed'));
-                next(i + 1);
-            });
-        })(0);
+    function startPerms(op, title, paths, params, ov) {
+        params.paths = JSON.stringify(paths);
+        modalBusy(ov, true);
+        postJson(op, params).then(function (d) {
+            if (!d.ok) { modalFail(ov, title, d.error || T('Could not start.')); return; }
+            openProgress(op, d.job, ov, function () { refreshRows(paths); });
+        });
     }
 
     var PERM_BITS = [256,128,64, 32,16,8, 4,2,1];
@@ -3280,7 +3410,7 @@
     function promptPermission() {
         var paths = selectedPaths();
         if (!paths.length) return;
-        fetchJson('attrs', 'path=' + encodeURIComponent(paths[0])).then(function (a) {
+        fetchJson('attrs', 'path=' + encodeURIComponent(paths[0])).catch(function () { return null; }).then(function (a) {
             if (!a || !a.ok) { noteModal(T('Permission'), '<p class="fv-confirm">' + esc((a && a.error) || T('Cannot read attributes.')) + '</p>'); return; }
             openPermissionDialog(paths, a);
         });
@@ -3288,7 +3418,7 @@
 
     function openPermissionDialog(paths, a) {
         var mode = parseInt(a.mode, 8) || 0;
-        var rows = [T('Owner'), T('Group'), T('Other')];
+        var rows = [E('Owner'), E('Group'), E('Other')];
         var grid = '<table class="fv-perm"><tr><th></th><th>r</th><th>w</th><th>x</th></tr>';
         for (var r = 0; r < 3; r++) {
             grid += '<tr><td>' + rows[r] + '</td>';
@@ -3301,10 +3431,10 @@
         grid += '</table>';
 
         var inner =
-            (paths.length > 1 ? '<p class="fv-confirm" style="margin-bottom:.6rem">' + tf('Applies to %s items.', paths.length) + '</p>' : '') +
+            (paths.length > 1 ? '<p class="fv-confirm" style="margin-bottom:.6rem">' + E('Applies to {count} items.', { count: paths.length }) + '</p>' : '') +
             grid +
-            '<div class="fv-permline">' + T('Mode') + ' <code id="fv-perm-oct">000</code></div>' +
-            '<label class="fv-check"><input type="checkbox" id="fv-perm-rec"> ' + T('Apply to all contents (folders)') + '</label>' +
+            '<div class="fv-permline">' + E('Mode') + ' <code id="fv-perm-oct">000</code></div>' +
+            '<label class="fv-check"><input type="checkbox" id="fv-perm-rec"> ' + E('Apply to all contents (folders)') + '</label>' +
             defaultsRowHtml() +
             '<div class="fv-modal__err" style="display:none"></div>';
 
@@ -3312,9 +3442,7 @@
         var special = (typeof a.mode === 'string' && a.mode.length === 4) ? a.mode.charAt(0) : '0';
         var ov = modalOpen(T('Permission'), inner, T('Apply'), 'fv-btn--primary', function (ov) {
             var oct = (special !== '0' ? special : '') + readPermOctal(ov);
-            var rec = ov.querySelector('#fv-perm-rec').checked ? 1 : '';
-            modalBusy(ov, true);
-            applyToEach('chmod', paths, function (p) { return { path: p, mode: oct, recursive: rec }; }, T('Permission'));
+            startPerms('chmod', T('Permission'), paths, { mode: oct, recursive: ov.querySelector('#fv-perm-rec').checked ? 1 : '' }, ov);
         });
 
         var sync = function () { ov.querySelector('#fv-perm-oct').textContent = permPreview(ov, isDir, special); };
@@ -3325,29 +3453,28 @@
     }
 
     function defaultsRowHtml() {
-        return '<div class="fv-defaults"><span>' + T('nobody:users, folders 777, files 666') + '</span>' +
-               '<button type="button" class="fv-btn" id="fv-defaults">' + T('Unraid defaults') + '</button></div>';
+        return '<div class="fv-defaults"><span>' + E('nobody:users, folders 777, files 666') + '</span>' +
+               '<button type="button" class="fv-btn" id="fv-defaults">' + E('Unraid defaults') + '</button></div>';
     }
     function bindDefaults(ov, paths) {
         var b = ov.querySelector('#fv-defaults');
         if (b) b.addEventListener('click', function () { promptNewPerms(paths); });
     }
     function promptNewPerms(paths) {
-        var what = paths.length === 1 ? '<b>' + esc(baseName(paths[0])) + '</b>' : '<b>' + tf('%s items', paths.length) + '</b>';
+        var what = paths.length === 1 ? '<b>' + esc(baseName(paths[0])) + '</b>' : '<b>' + E('{count} items', { count: paths.length }) + '</b>';
         var inner =
-            '<p class="fv-confirm">' + tf('Set %s and everything inside to nobody:users, folders 777 and files 666?', what) + '</p>' +
-            '<p class="fv-confirm" style="color:var(--fv-text-dim)">' + T('The same as New Permissions in Tools, for these items only. Links are left as they are.') + '</p>' +
+            '<p class="fv-confirm">' + H('Set {what} and everything inside to nobody:users, folders 777 and files 666?', { what: what }) + '</p>' +
+            '<p class="fv-confirm" style="color:var(--fv-text-dim)">' + E('The same as New Permissions in Tools, for these items only. Links are left as they are.') + '</p>' +
             '<div class="fv-modal__err" style="display:none"></div>';
         modalOpen(T('Unraid defaults'), inner, T('Apply'), 'fv-btn--primary', function (ov) {
-            modalBusy(ov, true);
-            applyToEach('newperms', paths, function (p) { return { path: p }; }, T('Unraid defaults'));
+            startPerms('newperms', T('Unraid defaults'), paths, {}, ov);
         });
     }
 
     function promptOwner() {
         var paths = selectedPaths();
         if (!paths.length) return;
-        fetchJson('attrs', 'path=' + encodeURIComponent(paths[0])).then(function (a) {
+        fetchJson('attrs', 'path=' + encodeURIComponent(paths[0])).catch(function () { return null; }).then(function (a) {
             if (!a || !a.ok) { noteModal(T('Owner'), '<p class="fv-confirm">' + esc((a && a.error) || T('Cannot read attributes.')) + '</p>'); return; }
             openOwnerDialog(paths, a);
         });
@@ -3355,11 +3482,11 @@
 
     function openOwnerDialog(paths, a) {
         var inner =
-            (paths.length > 1 ? '<p class="fv-confirm" style="margin-bottom:.6rem">' + tf('Applies to %s items.', paths.length) + '</p>' : '') +
-            '<label class="fv-field"><span>' + T('User') + '</span><input type="text" class="fv-input" id="fv-own-user" autocomplete="off" spellcheck="false" value="' + esc(a.owner) + '"></label>' +
-            '<label class="fv-field"><span>' + T('Group') + '</span><input type="text" class="fv-input" id="fv-own-group" autocomplete="off" spellcheck="false" value="' + esc(a.group) + '"></label>' +
-            '<p class="fv-hint">' + T('Name or numeric id. Leave a field empty to keep it as is.') + '</p>' +
-            '<label class="fv-check"><input type="checkbox" id="fv-own-rec"> ' + T('Apply to all contents (folders)') + '</label>' +
+            (paths.length > 1 ? '<p class="fv-confirm" style="margin-bottom:.6rem">' + E('Applies to {count} items.', { count: paths.length }) + '</p>' : '') +
+            '<label class="fv-field"><span>' + E('User') + '</span><input type="text" class="fv-input" id="fv-own-user" autocomplete="off" spellcheck="false" value="' + esc(a.owner) + '"></label>' +
+            '<label class="fv-field"><span>' + E('Group') + '</span><input type="text" class="fv-input" id="fv-own-group" autocomplete="off" spellcheck="false" value="' + esc(a.group) + '"></label>' +
+            '<p class="fv-hint">' + E('Name or numeric id. Leave a field empty to keep it as is.') + '</p>' +
+            '<label class="fv-check"><input type="checkbox" id="fv-own-rec"> ' + E('Apply to all contents (folders)') + '</label>' +
             defaultsRowHtml() +
             '<div class="fv-modal__err" style="display:none"></div>';
 
@@ -3367,9 +3494,7 @@
             var user  = ov.querySelector('#fv-own-user').value.trim();
             var group = ov.querySelector('#fv-own-group').value.trim();
             if (!user && !group) { modalError(ov, T('Set a user or a group.')); return; }
-            var rec = ov.querySelector('#fv-own-rec').checked ? 1 : '';
-            modalBusy(ov, true);
-            applyToEach('chown', paths, function (p) { return { path: p, user: user, group: group, recursive: rec }; }, T('Owner'));
+            startPerms('chown', T('Owner'), paths, { user: user, group: group, recursive: ov.querySelector('#fv-own-rec').checked ? 1 : '' }, ov);
         });
         ov.querySelector('#fv-own-user').focus();
         bindDefaults(ov, paths);
@@ -3378,7 +3503,6 @@
     function resetEditState() {
         _editing = false;
         _editBaseline = '';
-        _editMtime = 0;
         _editCtx = null;
     }
     function editorDirty() {
@@ -3390,45 +3514,55 @@
         if (!editorDirty()) { resetEditState(); onOk(); return; }
 
         var done = false;
-        _modalOnClose = function () { if (!done) { done = true; if (onCancel) onCancel(); } };
         modalOpen(T('Unsaved changes'),
-            '<p class="fv-confirm">' + T('This file has changes that were not saved. Leaving now discards them.') + '</p>',
+            '<p class="fv-confirm">' + E('This file has changes that were not saved. Leaving now discards them.') + '</p>',
             T('Discard'), 'fv-btn--danger',
             function () { done = true; modalClose(); resetEditState(); onOk(); });
+        _modalOnClose = function () { if (!done && onCancel) onCancel(); };
+    }
+    function beforeTouching(paths, go) {
+        if (!_editing || paths.indexOf(_editCtx.path) < 0) { go(); return; }
+        leaveEditOk(function () { clearPreview(); go(); });
     }
 
     function enterEdit() {
         if (!_editMode) return;
         var ctx = _previewFile;
         if (!ctx || (ctx.cat !== 'code' && ctx.cat !== 'md')) return;
-        fetchJson('filetext', 'path=' + encodeURIComponent(ctx.path)).then(function (d) {
+        fetchJson('filetext', 'path=' + encodeURIComponent(ctx.path)).catch(function () { return null; }).then(function (d) {
+            if (_previewFile !== ctx) return;
             if (!d || !d.ok) { noteModal(T('Edit'), '<p class="fv-confirm">' + esc((d && d.error) || T('This file cannot be edited.')) + '</p>'); return; }
-            openEditor(ctx, d.content, d.mtime);
+            openEditor(ctx, d.content, d.ver);
         });
     }
 
-    function openEditor(ctx, content, mtime) {
-        _editing = true; _editCtx = ctx; _editMtime = mtime; _editBaseline = content;
+    function openEditor(ctx, content, ver) {
+        var crlf = (content.match(/\r\n/g) || []).length;
+        _editing = true;
+        _editCtx = { path: ctx.path, cat: ctx.cat, size: ctx.size, name: ctx.name, ext: ctx.ext, ver: ver,
+                     crlf: crlf * 2 > (content.match(/\n/g) || []).length, saving: false, again: false };
         setPvHead(ctx.name, (ctx.ext ? '.' + ctx.ext : T('Text')) + ' \u00b7 ' + T('editing'), 'code');
         _bodyEl.innerHTML =
             '<div class="fv-ed">' +
               '<div class="fv-ed__find" id="fv-ed-find" hidden>' +
-                '<input type="text" class="fv-input fv-ed__q" id="fv-ed-q" placeholder="' + T('Find') + '" autocomplete="off" spellcheck="false">' +
-                '<label class="fv-ed__case" title="' + T('Match case') + '"><input type="checkbox" id="fv-ed-case"> Aa</label>' +
+                '<input type="text" class="fv-input fv-ed__q" id="fv-ed-q" placeholder="' + E('Find') + '" autocomplete="off" spellcheck="false">' +
+                '<label class="fv-ed__case" title="' + E('Match case') + '"><input type="checkbox" id="fv-ed-case"> Aa</label>' +
                 '<span class="fv-ed__hits" id="fv-ed-hits"></span>' +
-                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-prev" title="' + T('Previous') + '">\u25b4</button>' +
-                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-next" title="' + T('Next') + '">\u25be</button>' +
-                '<input type="text" class="fv-input fv-ed__r" id="fv-ed-r" placeholder="' + T('Replace with') + '" autocomplete="off" spellcheck="false">' +
-                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-rep">' + T('Replace') + '</button>' +
-                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-repall">' + T('Replace all') + '</button>' +
-                '<button type="button" class="fv-btn fv-ed__b fv-ed__x" id="fv-ed-close" title="' + T('Close') + '">\u00d7</button>' +
+                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-prev" title="' + E('Previous') + '">\u25b4</button>' +
+                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-next" title="' + E('Next') + '">\u25be</button>' +
+                '<input type="text" class="fv-input fv-ed__r" id="fv-ed-r" placeholder="' + E('Replace with') + '" autocomplete="off" spellcheck="false">' +
+                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-rep">' + E('Replace') + '</button>' +
+                '<button type="button" class="fv-btn fv-ed__b" id="fv-ed-repall">' + E('Replace all') + '</button>' +
+                '<button type="button" class="fv-btn fv-ed__b fv-ed__x" id="fv-ed-close" title="' + E('Close') + '">\u00d7</button>' +
               '</div>' +
               '<div class="fv-ed__box"><pre class="fv-ed__gutter" id="fv-ed-gutter" aria-hidden="true"></pre>' +
-                '<textarea id="fv-editor" class="fv-editor" spellcheck="false" wrap="off"></textarea></div>' +
+                '<div class="fv-ed__text"><textarea id="fv-editor" class="fv-editor" spellcheck="false" wrap="off"></textarea>' +
+                '<div class="fv-ed__hit" id="fv-ed-hit" aria-hidden="true" hidden><div></div></div></div></div>' +
               '<div class="fv-ed__status" id="fv-ed-status"></div>' +
             '</div>';
         var ta = document.getElementById('fv-editor');
         ta.value = content;
+        _editBaseline = ta.value;
         var save = addTool(T('Save'), T('Save changes') + ' (Ctrl+S)', function () { saveEdit(false); });
         save.classList.add('fv-pv-btn--primary');
         addTool(T('Find'), T('Find and replace') + ' (Ctrl+F)', function () { edShowFind(false); });
@@ -3455,12 +3589,13 @@
             var pos = ta.selectionStart, before = ta.value.slice(0, pos);
             var ln = before.split('\n').length, col = pos - before.lastIndexOf('\n');
             var el = document.getElementById('fv-ed-status');
-            if (el) el.textContent = tf('Ln %s, Col %s', ln, col) + ' \u00b7 ' + (lines === 1 ? T('1 line') : tf('%s lines', lines)) +
-                                     (ta.selectionEnd > pos ? ' \u00b7 ' + tf('%s selected', ta.selectionEnd - pos) : '') +
+            if (el) el.textContent = T('Ln {line}, Col {col}', { line: ln, col: col }) + ' \u00b7 ' + (lines === 1 ? T('1 line') : T('{count} lines', { count: lines })) +
+                                     (ta.selectionEnd > pos ? ' \u00b7 ' + T('{count} selected', { count: ta.selectionEnd - pos }) : '') +
                                      (editorDirty() ? ' \u00b7 ' + T('modified') : '');
         }
-        ta.addEventListener('scroll', function () { gutter.scrollTop = ta.scrollTop; });
-        ta.addEventListener('input', function () { renumber(); status(); edRecount(); });
+        ta.addEventListener('scroll', function () { gutter.scrollTop = ta.scrollTop; edHitMove(); });
+        ta.addEventListener('focus', edHitHide);
+        ta.addEventListener('input', function () { renumber(); status(); edHitHide(); edRecount(); });
         ta.addEventListener('keyup', status);
         ta.addEventListener('click', status);
         ta.addEventListener('select', status);
@@ -3502,10 +3637,11 @@
         bar.hidden = false;
         var q = document.getElementById('fv-ed-q');
         var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
-        if (sel && sel.indexOf('\n') === -1) q.value = sel;
+        var one = sel && sel.indexOf('\n') === -1;
+        if (one) q.value = sel;
         var target = replace ? document.getElementById('fv-ed-r') : q;
         target.focus(); target.select();
-        edRecount();
+        if (one) edFind(0); else edRecount();
     }
     function edHideFind() {
         var bar = document.getElementById('fv-ed-find'), ta = edTa();
@@ -3535,10 +3671,30 @@
         hits.textContent = m.length ? ((cur >= 0 ? (cur + 1) + ' / ' : '') + (m.length >= 20000 ? '20000+' : m.length)) : T('no matches');
         hits.classList.toggle('fv-sp-warn', !m.length);
     }
+    function edHit() {
+        var ta = edTa(), hit = document.getElementById('fv-ed-hit'), row = hit.firstChild;
+        var css = getComputedStyle(ta), pad = parseFloat(css.paddingTop), lh = parseFloat(css.lineHeight);
+        if (ta.scrollHeight > ta.clientHeight) lh = (ta.scrollHeight - 2 * pad) / ta.value.split('\n').length;
+        var a = ta.selectionStart, from = ta.value.lastIndexOf('\n', a - 1) + 1;
+        row.innerHTML = esc(ta.value.slice(from, a)) + '<mark>' + esc(ta.value.slice(a, ta.selectionEnd)) + '</mark>';
+        row.style.top = pad + (ta.value.slice(0, from).split('\n').length - 1) * lh + 'px';
+        hit.hidden = false;
+        edHitMove();
+        return row;
+    }
+    function edHitHide() {
+        var hit = document.getElementById('fv-ed-hit');
+        if (hit) hit.hidden = true;
+    }
+    function edHitMove() {
+        var ta = edTa(), hit = document.getElementById('fv-ed-hit');
+        if (ta && hit) hit.firstChild.style.transform = 'translate(' + -ta.scrollLeft + 'px,' + -ta.scrollTop + 'px)';
+    }
     function edFind(dir) {
         var ta = edTa(), q = document.getElementById('fv-ed-q');
         if (!ta || !q) return false;
         var m = edMatches();
+        edHitHide();
         if (!m.length) { edRecount(); return false; }
         var len = q.value.length, pick = -1;
         if (dir > 0) {
@@ -3551,12 +3707,12 @@
             for (var k = 0; k < m.length; k++) if (m[k] >= ta.selectionStart) { pick = k; break; }
             if (pick < 0) pick = 0;
         }
-        var pos = m[pick];
-        ta.setSelectionRange(pos, pos + len);
-        var line = ta.value.slice(0, pos).split('\n').length - 1;
-        var lh = parseFloat(getComputedStyle(ta).lineHeight) || 20;
-        var top = line * lh;
-        if (top < ta.scrollTop || top > ta.scrollTop + ta.clientHeight - lh * 2) ta.scrollTop = Math.max(0, top - ta.clientHeight / 2);
+        ta.setSelectionRange(m[pick], m[pick] + len);
+        var row = edHit(), x = row.lastChild.offsetLeft, w = row.lastChild.offsetWidth, y = row.offsetTop, h = row.offsetHeight;
+        if (y < ta.scrollTop || y + h * 2.5 > ta.scrollTop + ta.clientHeight) ta.scrollTop = y - ta.clientHeight / 2;
+        if (x < ta.scrollLeft || x + w + 20 > ta.scrollLeft + ta.clientWidth) ta.scrollLeft = x - ta.clientWidth / 2;
+        edHitMove();
+        if (document.activeElement === ta) edHitHide();
         edRecount();
         if (ta.fvStatus) ta.fvStatus();
         return true;
@@ -3585,7 +3741,7 @@
         ta.setSelectionRange(Math.min(pos, ta.value.length), Math.min(pos, ta.value.length));
         ta.dispatchEvent(new Event('input'));
         var hits = document.getElementById('fv-ed-hits');
-        if (hits) { hits.textContent = tf('%s replaced', m.length); hits.classList.remove('fv-sp-warn'); }
+        if (hits) { hits.textContent = T('{count} replaced', { count: m.length }); hits.classList.remove('fv-sp-warn'); }
     }
 
     function setEditorBusy(on) {
@@ -3601,27 +3757,35 @@
     }
 
     function saveEdit(force) {
-        var ta = document.getElementById('fv-editor');
-        if (!ta || !_editCtx) return;
-        var content = ta.value;
+        var ta = document.getElementById('fv-editor'), ctx = _editCtx;
+        if (!ta || !ctx) return;
+        if (ctx.saving) { ctx.again = true; return; }
+        var text = ta.value;
+        ctx.saving = true;
         setEditorBusy(true);
-        postJson('save', { path: _editCtx.path, content: content, mtime: _editMtime, force: force ? 1 : '' }).then(function (d) {
+        postJson('save', { path: ctx.path, content: ctx.crlf ? text.replace(/\n/g, '\r\n') : text, ver: ctx.ver, force: force ? 1 : '' }).then(function (d) {
+            var again = ctx.again;
+            ctx.saving = ctx.again = false;
+            if (_editCtx !== ctx) return;
             setEditorBusy(false);
-            if (d && d.ok) { _editBaseline = content; _editMtime = d.mtime; flashSaved(); if (ta.fvStatus) ta.fvStatus(); return; }
-            if (d && d.stale) { confirmStale(); return; }
-            noteModal(T('Save'), '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + esc((d && d.error) || T('Could not save.')) + '</p>');
+            if (d.stale) { confirmStale(); return; }
+            if (!d.ok) { noteModal(T('Save'), '<p class="fv-confirm" style="color:var(--fv-warn-text)">' + esc(d.error || T('Could not save.')) + '</p>'); return; }
+            _editBaseline = text; ctx.ver = d.ver;
+            if (again && ta.value !== text) { saveEdit(false); return; }
+            flashSaved();
+            if (ta.fvStatus) ta.fvStatus();
         });
     }
 
     function confirmStale() {
         modalOpen(T('File changed on disk'),
-            '<p class="fv-confirm">' + T('This file was changed outside the editor since you opened it. Overwrite it with your version?') + '</p>',
+            '<p class="fv-confirm">' + E('This file was changed outside the editor since you opened it. Overwrite it with your version?') + '</p>',
             T('Overwrite'), 'fv-btn--danger', function () { modalClose(); saveEdit(true); });
     }
 
     function cancelEdit() {
         if (editorDirty()) {
-            modalOpen(T('Discard changes'), '<p class="fv-confirm">' + T('Discard your unsaved changes?') + '</p>',
+            modalOpen(T('Discard changes'), '<p class="fv-confirm">' + E('Discard your unsaved changes?') + '</p>',
                 T('Discard'), 'fv-btn--danger', function () { modalClose(); exitToPreview(); });
             return;
         }
@@ -3698,16 +3862,13 @@
         });
 
         if (_sideBtn) _sideBtn.addEventListener('click', function (e) { e.preventDefault(); setSplit(!_split); });
-        if (_filterWideEl) _filterWideEl.addEventListener('input', applyFilter);
+        if (_filterWideEl) _filterWideEl.addEventListener('input', onFilter);
 
         if (_bodyEl) _bodyEl.addEventListener('change', function (e) {
             var t = e.target;
             if (!t) return;
             if (t.id === 'fv-fo-all') {
-                if (t.checked) { selectAllVisible(); return; }
-                _selected = {};
-                syncListChecks();
-                updateSelUi();
+                selectVisible(t.checked);
                 return;
             }
             if (t.classList && t.classList.contains('fv-focb')) {
@@ -3752,9 +3913,10 @@
         if (_searchBtn) _searchBtn.addEventListener('click', enterSearchMode);
         if (_hashBtn) _hashBtn.addEventListener('click', promptChecksum);
         _listEl.addEventListener('change', onListChange);
+        bindTips();
         updateOps();
 
-        if (_filterEl) _filterEl.addEventListener('input', applyFilter);
+        if (_filterEl) _filterEl.addEventListener('input', onFilter);
         var modeBtn = document.getElementById('fv-mode');
         if (modeBtn) modeBtn.addEventListener('click', function (e) { e.preventDefault(); setMode(!_editMode); });
         document.addEventListener('keydown', onKey);
@@ -3763,6 +3925,7 @@
             e.preventDefault();
             e.returnValue = '';
         });
+        window.addEventListener('pagehide', function () { if (_upActive) _upActive.leave(); });
 
         setMode(!!_cfg.editDefault);
         setSplit(sideOn());

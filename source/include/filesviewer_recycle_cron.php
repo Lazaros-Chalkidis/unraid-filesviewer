@@ -1,7 +1,7 @@
 <?php
 /* ============================================================================
    FILES VIEWER - recycle bin cron
-   Copyright (C) 2026 Lazaros Chalkidis
+   Copyright (C) 2026-27 Lazaros Chalkidis
    License: GPLv3
    ========================================================================= */
 declare(strict_types=1);
@@ -9,8 +9,13 @@ if (PHP_SAPI !== 'cli') exit(1);
 
 require_once __DIR__ . '/filesviewer_api.php';
 
-$_POST = ['mode' => 'expired', 'scope' => 'all'];
-$r = FilesViewerEndpoint::recyclePurge();
+$run = '/tmp/filesviewer';
+if (!is_dir($run) && !@mkdir($run, 0700, true)) exit(0);
+$lock = @fopen($run . '/bins.lock', 'c');
+if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) exit(0);
+
+FilesViewerEndpoint::sweepUploads();
+$r = FilesViewerEndpoint::purgeAwake();
 
 $purged = (int)($r['purged'] ?? 0);
 if ($purged > 0 || empty($r['ok'])) {

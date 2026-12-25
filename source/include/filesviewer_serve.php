@@ -1,7 +1,7 @@
 <?php
 /* ============================================================================
    FILES VIEWER
-   Copyright (C) 2026 Lazaros Chalkidis
+   Copyright (C) 2026-27 Lazaros Chalkidis
    License: GPLv3
    ========================================================================= */
 
@@ -60,7 +60,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && isset($_POST['zip'])) {
         if (is_dir($path)) {
             if (!$zip->dir($rel . '/', (int)$st['mtime'], (int)$st['mode'])) return false;
             foreach ((array)@scandir($path) as $e) {
-                if ($e === '.' || $e === '..') continue;
+                if ($e === '.' || $e === '..' || $e === FilesViewerEndpoint::BIN_DIR) continue;
                 if (!$walk($path . '/' . $e, $rel . '/' . $e)) return false;
             }
             return true;

@@ -1,108 +1,89 @@
 #!/usr/bin/env python3
 # ============================================================================
 # FILES VIEWER
-# Copyright (C) 2026 Lazaros Chalkidis
+# Copyright (C) 2026-27 Lazaros Chalkidis
 # License: GPLv3
 # =========================================================================
 
+import json
 import os
 import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'source')
-LANG = os.path.join(ROOT, 'languages')
+LANG = os.path.join(SRC, 'languages')
+HEAD = 'window.fvI18nMessages = '
 
-STRIP = re.compile(r"&amp;|[?{}|&~!\[\]()/:*^.\"']|<.+?/?>")
-RESERVED = re.compile(r'^(null|yes|no|true|false|on|off|none)$', re.I)
+TEXT = r"'((?:[^'\\]|\\.)*)'"
+CALL = re.compile(r'(?<![\w$])(?:fv_[teh]|(?:FVI18n\.)?[TEHteh])\(\s*' + TEXT)
+QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|' + TEXT)
+SENTENCE = re.compile(r"[A-Za-z{][\w{}/]*,? [A-Za-z][^$<>=()]*[^\s:]")
+HOLE = re.compile(r'\{\w+\}')
 
-CALL = re.compile(r"(?<![A-Za-z0-9_])(?:_|T|tf)\('((?:[^'\\]|\\.)*)'")
 
-def key_of(text):
-    k = STRIP.sub('', text)
-    return re.sub(r'  +', ' ', k).strip()
+def read(*path):
+    with open(os.path.join(*path), encoding='utf-8') as f:
+        return f.read()
 
-def calls(text):
-    return [m.group(1).replace("\\'", "'") for m in CALL.finditer(text)]
 
 def collect():
-    page, js = {}, {}
+    found = set()
     for name in sorted(os.listdir(SRC)):
-        if not name.endswith('.page'):
-            continue
-        body = open(os.path.join(SRC, name), encoding='utf-8').read()
-        scripts = re.findall(r'<script[^>]*>(.*?)</script>', body, re.S)
-        rest = re.sub(r'<script[^>]*>.*?</script>', '', body, flags=re.S)
-        for t in calls(rest):
-            page.setdefault(key_of(t), t)
-        for sc in scripts:
-            for t in calls(sc):
-                js.setdefault(key_of(t), t)
-    for name in sorted(os.listdir(os.path.join(SRC, 'js'))):
-        if not name.endswith('.js'):
-            continue
-        body = open(os.path.join(SRC, 'js', name), encoding='utf-8').read()
-        for t in calls(body):
-            js.setdefault(key_of(t), t)
-    return page, js
+        if name.endswith('.page'):
+            found.update(CALL.findall(read(SRC, name)))
+    found.update(CALL.findall(read(SRC, 'js', 'filesviewer-tool.js')))
+    for name in ('filesviewer_api.php', 'filesviewer_worker.php', 'filesviewer_zip.php'):
+        body = read(SRC, 'include', name)
+        found.update(CALL.findall(body))
+        for text in QUOTED.findall(body):
+            text = text.removeprefix(' - ')
+            if SENTENCE.fullmatch(text) or text == 'missing':
+                found.add(text)
+    return {t.replace("\\'", "'") for t in found}
 
-def check(keys, is_js):
-    for k in keys:
-        if '=' in k or '#' in k or ';' in k:
-            print(f'  WARN unusable key for the ini parser: {k}')
-        if is_js and RESERVED.match(k):
-            print(f'  WARN a bare reserved word never matches in javascript: {k}')
 
-def read_lang(path):
-    out, order = {}, []
-    if not os.path.exists(path):
-        return out, order
-    for line in open(path, encoding='utf-8'):
-        line = line.rstrip('\n')
-        if '=' not in line or line.startswith('#') or line.startswith(':'):
-            continue
-        k, v = line.split('=', 1)
-        out[k] = v
-        order.append(k)
-    return out, order
+def load(path):
+    body = read(path)
+    return json.loads(body[body.index('{'):body.rindex('}') + 1])
 
-def sync(path, keys, write):
-    have, order = read_lang(path)
-    missing = [k for k in keys if k not in have]
-    stale = [k for k in order if k not in keys]
-    label = os.path.relpath(path, ROOT)
-    print(f'{label}: {len(keys)} keys, {len(missing)} missing, {len(stale)} stale, '
-          f'{sum(1 for k in keys if have.get(k))} translated')
-    for k in stale:
-        print(f'  stale: {k}')
-    if not write:
-        return
-    lines = []
-    for k in order:
-        if k in keys:
-            lines.append(f'{k}={have[k]}')
-    for k in missing:
-        lines.append(f'{k}=')
+
+def save(path, messages):
+    rows = ',\n'.join('    %s: %s' % (json.dumps(k, ensure_ascii=False), json.dumps(messages[k], ensure_ascii=False))
+                      for k in sorted(messages, key=lambda k: (k.lower(), k)))
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
-        f.write('\n'.join(lines) + '\n')
+        f.write(HEAD + '{\n' + rows + '\n};\n')
+
 
 def main():
-    write = '--write' in sys.argv
-    page, js = collect()
-    print(f'page strings: {len(page)}   javascript strings: {len(js)}')
-    check(page, False)
-    check(js, True)
-    if '--keys' in sys.argv:
-        for k in page: print('P', k)
-        for k in js: print('J', k)
-    if not os.path.isdir(LANG):
-        return
-    for loc in sorted(os.listdir(LANG)):
-        d = os.path.join(LANG, loc)
-        if not os.path.isdir(d):
-            continue
-        sync(os.path.join(d, 'filesviewer.txt'), list(page), write)
-        sync(os.path.join(d, 'javascript.filesviewer.txt'), list(js), write)
+    args = sys.argv[1:]
+    keys = collect()
+    if '--keys' in args:
+        print('\n'.join(sorted(keys, key=str.lower)))
+        return 0
+    print(f'{len(keys)} strings in the code')
+    if '--new' in args:
+        path = os.path.join(LANG, args[args.index('--new') + 1] + '.js')
+        if os.path.exists(path):
+            print(f'{os.path.basename(path)} is already there')
+            return 1
+        save(path, {k: k for k in keys})
+    bad = 0
+    for name in sorted(os.listdir(LANG)):
+        path = os.path.join(LANG, name)
+        have = load(path)
+        missing = sorted(keys - set(have))
+        stale = sorted(set(have) - keys)
+        holes = sorted(k for k in have if sorted(HOLE.findall(k)) != sorted(HOLE.findall(have[k])))
+        print(f'{name}: {len(have)} strings, {len(missing)} missing, {len(stale)} stale, {len(holes)} with a wrong placeholder')
+        for label, rows in (('missing', missing), ('stale', stale), ('placeholder', holes)):
+            for k in rows:
+                print(f'  {label}: {k}')
+        bad += len(missing) + len(stale) + len(holes)
+        if '--write' in args and (missing or stale):
+            save(path, {k: have.get(k, k) for k in keys})
+    return 1 if bad else 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

@@ -1,7 +1,7 @@
 <?php
 /* ============================================================================
    FILES VIEWER - background worker
-   Copyright (C) 2026 Lazaros Chalkidis
+   Copyright (C) 2026-27 Lazaros Chalkidis
    License: GPLv3
    ========================================================================= */
 
@@ -11,6 +11,7 @@ if (PHP_SAPI !== 'cli') exit(1);
 
 require_once __DIR__ . '/filesviewer_api.php';
 require_once __DIR__ . '/filesviewer_zip.php';
+require_once __DIR__ . '/filesviewer_i18n.php';
 
 $id  = (string)($argv[1] ?? '');
 $dir = FilesViewerEndpoint::jobDir($id);
@@ -40,6 +41,10 @@ final class FilesViewerWorker
     private static float  $lastFlush  = 0.0;
     private static float  $t0         = 0.0;
     private static string $op         = '';
+    private static bool   $wipe       = false;
+    private static array  $perms      = [];
+    private static int    $counted    = 0;
+    private static bool   $halt       = false;
 
     public static function run(string $id, string $dir, array $spec): void
     {
@@ -51,10 +56,12 @@ final class FilesViewerWorker
         register_shutdown_function(function () use ($id) {
             $st = FilesViewerEndpoint::jobRead($id);
             if (is_array($st) && !in_array($st['state'] ?? '', ['done', 'cancelled', 'error'], true)) {
+                self::putAttrs();
                 if (self::$xDest !== '') FilesViewerEndpoint::removeTree(self::$xDest);
                 FilesViewerEndpoint::jobPatch($id, ['state' => 'error', 'message' => 'the job stopped unexpectedly', 'current' => '']);
-                self::notify('error', 'stopped unexpectedly');
+                self::notify('error', 'the job stopped unexpectedly');
             }
+            self::log();
         });
         if (function_exists('pcntl_async_signals')) {
             pcntl_async_signals(true);
@@ -67,6 +74,8 @@ final class FilesViewerWorker
         if ($op === 'checksum') { self::checksum($spec); return; }
         if ($op === 'extract') { self::extract($spec);   return; }
         if ($op === 'compress') { self::compress($spec); return; }
+        if ($op === 'delete' || $op === 'recycle_purge') { self::wipe($spec); return; }
+        if (in_array($op, ['chmod', 'chown', 'newperms'], true)) { self::perms($spec); return; }
 
         $sources  = is_array($spec['sources'] ?? null) ? $spec['sources'] : [];
         $dest     = (string)($spec['dest'] ?? '');
@@ -82,36 +91,126 @@ final class FilesViewerWorker
             return;
         }
         foreach ($sources as $s) {
-            if (FilesViewerEndpoint::safePath((string)$s) === null) {
+            if (FilesViewerEndpoint::safeEntry((string)$s) === null) {
                 self::patch(['state' => 'error', 'message' => 'bad job spec']);
                 return;
             }
         }
 
-        @set_time_limit(0);
+        $sizes = self::measureAll($sources);
+        if ($sizes === null) return;
 
-        $sizes = [];
-        foreach ($sources as $s) {
-            $sizes[$s] = self::measure((string)$s);
-            self::$bytesTotal += $sizes[$s][0];
-            self::$itemsTotal += $sizes[$s][1];
+        FilesViewerEndpoint::tidy($dest, $id);
+        foreach (array_chunk($sources, self::XA_BATCH) as $set) {
+            self::$xaTop = $set;
+            foreach ($set as $s) {
+                if (self::cancelled()) break 2;
+                self::processTop((string)$s, $dest, $op, $conflict, $sizes[$s]);
+            }
         }
+        self::putAttrs();
+        self::finish();
+    }
 
-        self::patch(['state' => 'running', 'op' => $op, 'bytes_total' => self::$bytesTotal,
-                     'bytes_done' => 0, 'items_total' => self::$itemsTotal, 'items_done' => 0, 'current' => '']);
-
-        foreach ($sources as $s) {
-            if (self::cancelled()) break;
-            self::processTop((string)$s, $dest, $op, $conflict, $sizes[$s]);
-        }
-
+    private static function finish(): void
+    {
         if (self::cancelled()) {
             self::patch(['state' => 'cancelled', 'current' => '']);
-        } else {
-            self::flush(true);
-            self::patch(['state' => 'done', 'current' => '', 'failed' => self::$failed]);
-            self::notify('done');
+            return;
         }
+        self::flush(true);
+        self::patch(['state' => 'done', 'current' => ''] + self::failedState());
+        self::notify('done');
+    }
+
+    private static function wipe(array $spec): void
+    {
+        $bin  = self::$op === 'recycle_purge';
+        $list = [];
+        foreach ((array)($spec['sources'] ?? []) as $s) {
+            $real = $bin ? FilesViewerEndpoint::eventPath((string)$s) : FilesViewerEndpoint::safeEntry((string)$s);
+            if ($real === null || (!$bin && FilesViewerEndpoint::isProtectedPath($real))) self::fail((string)$s, 'not there any more, or not allowed');
+            else $list[] = $real;
+        }
+
+        self::$wipe = true;
+        if (self::measureAll($list) === null) return;
+        foreach ($list as $path) self::remove($path);
+        if ($bin) {
+            $bins = array_values(array_unique(array_map('dirname', $list)));
+            FilesViewerEndpoint::sweepBins($bins, $bins);
+        }
+        self::finish();
+    }
+
+    private static function remove(string $path): bool
+    {
+        if (self::cancelled()) return false;
+        if (is_link($path) || !is_dir($path)) {
+            $ok = @unlink($path);
+        } else {
+            $ok = true;
+            foreach (@scandir($path) ?: [] as $e) {
+                if ($e !== '.' && $e !== '..') $ok = self::remove($path . '/' . $e) && $ok;
+            }
+            if (!$ok) return false;
+            $ok = @rmdir($path);
+        }
+        if (!$ok) return self::fail($path, 'could not be deleted');
+        self::$itemsDone++;
+        self::flush(false, basename($path));
+        return true;
+    }
+
+    private static function perms(array $spec): void
+    {
+        $list = [];
+        foreach ((array)($spec['sources'] ?? []) as $s) {
+            $real = FilesViewerEndpoint::safeEntry((string)$s);
+            if ($real === null) self::fail((string)$s, 'not there any more, or not allowed');
+            elseif (is_link($real) && self::$op !== 'newperms') self::fail($real, 'links are left as they are');
+            else $list[] = $real;
+        }
+
+        self::$perms = $spec;
+        if (self::measureAll($list) === null) return;
+        foreach ($list as $path) self::setPerms($path);
+        self::finish();
+    }
+
+    private static function setPerms(string $path): void
+    {
+        $link = is_link($path);
+        $dir  = !$link && is_dir($path);
+        if ($link && isset(self::$perms['file'])) return;
+        if ($dir && self::$perms['deep']) {
+            $names = @scandir($path);
+            if ($names === false) self::fail($path, 'cannot be read');
+            foreach ($names ?: [] as $e) {
+                if ($e === '.' || $e === '..' || self::skipsBin($path, $e)) continue;
+                self::setPerms($path . '/' . $e);
+                if (self::cancelled()) return;
+            }
+        }
+        if (self::cancelled()) return;
+
+        $ok   = FilesViewerEndpoint::chownOne($path, self::$perms['uid'], self::$perms['gid']);
+        $mode = self::$perms[$dir ? 'dir' : 'file'] ?? null;
+        if ($mode !== null) $ok = @chmod($path, $mode) && $ok;
+        if (!$ok) { self::fail($path, 'could not be changed'); return; }
+        self::$itemsDone++;
+        self::flush(false, basename($path));
+    }
+
+    private static function log(): void
+    {
+        if (!in_array(self::$op, FilesViewerEndpoint::LOGGED_JOBS, true)) return;
+        $st = FilesViewerEndpoint::jobRead(self::$id) ?? [];
+        FilesViewerEndpoint::audit(self::$op, ['job' => self::$id, 'state' => $st['state'] ?? 'error', 'items' => self::$itemsDone]
+            + (($st['message'] ?? '') !== '' ? ['message' => $st['message']] : []) + (self::$failed ? ['failed' => count(self::$failed)] : []));
+        $list = self::failedState();
+        foreach ($list['failed'] as $f) FilesViewerEndpoint::audit(self::$op, ['job' => self::$id, 'failed' => $f]);
+        if ($list['failed_more']) FilesViewerEndpoint::audit(self::$op, ['job' => self::$id, 'failed' => 'and ' . $list['failed_more'] . ' more']);
     }
 
     private const NOTIFY_AFTER = 60;
@@ -123,19 +222,34 @@ final class FilesViewerWorker
         $bin = '/usr/local/emhttp/webGui/scripts/notify';
         if (!is_executable($bin)) return;
 
-        $verb = ['copy' => 'Copy', 'move' => 'Move', 'extract' => 'Extract', 'compress' => 'Compress', 'checksum' => 'Checksum'][self::$op] ?? '';
-        if ($verb === '') return;
+        $dynamix = @parse_ini_file('/boot/config/plugins/dynamix/dynamix.cfg', true) ?: [];
+        fv_i18n_init($dynamix['display']['locale'] ?? '');
+
+        $ok    = $state === 'done';
+        $title = ['copy'     => $ok ? fv_t('Copy finished')     : fv_t('Copy failed'),
+                  'move'     => $ok ? fv_t('Move finished')     : fv_t('Move failed'),
+                  'extract'  => $ok ? fv_t('Extract finished')  : fv_t('Extract failed'),
+                  'compress' => $ok ? fv_t('Compress finished') : fv_t('Compress failed'),
+                  'checksum' => $ok ? fv_t('Checksum finished') : fv_t('Checksum failed'),
+                  'chmod'    => $ok ? fv_t('Permission change finished') : fv_t('Permission change failed'),
+                  'newperms' => $ok ? fv_t('Permission change finished') : fv_t('Permission change failed'),
+                  'chown'    => $ok ? fv_t('Owner change finished') : fv_t('Owner change failed'),
+                  'delete'   => $ok ? fv_t('Delete finished')   : fv_t('Delete failed')][self::$wipe ? 'delete' : self::$op] ?? '';
+        if ($title === '') return;
         $took = self::fmtDur((int)round(microtime(true) - self::$t0));
-        if ($state === 'done') {
-            $desc = self::$itemsDone . ' ' . (self::$itemsDone === 1 ? 'item' : 'items') . ', ' . self::fmtBytes(self::$bytesDone) . ' in ' . $took;
+        if ($ok) {
+            $what = self::$itemsDone === 1 ? fv_t('1 item') : fv_t('{count} items', ['count' => self::$itemsDone]);
+            if (!self::$wipe && !self::$perms) $what .= ', ' . self::fmtBytes(self::$bytesDone);
+            $desc = fv_t('{what} in {time}', ['what' => $what, 'time' => $took]);
             $skipped = count(self::$failed) + self::$xSkipped + self::$cSkipped;
-            if ($skipped > 0) $desc .= ', ' . $skipped . ' skipped';
+            if ($skipped > 0) $desc .= ', ' . fv_t('{count} skipped', ['count' => $skipped]);
             if ($detail !== '') $desc .= ' - ' . $detail;
+            if (self::$xCut) $desc .= ', ' . fv_t('the archive may have been cut short');
         } else {
-            $desc = ($detail !== '' ? $detail : 'failed') . ' after ' . $took;
+            $desc = fv_t('{error} after {time}', ['error' => fv_t($detail), 'time' => $took]);
         }
-        @exec(escapeshellarg($bin) . ' -e "Files Viewer" -s ' . escapeshellarg($verb . ($state === 'done' ? ' finished' : ' failed'))
-            . ' -d ' . escapeshellarg($desc) . ' -i ' . ($state === 'done' ? 'normal' : 'warning')
+        @exec(escapeshellarg($bin) . ' -e "Files Viewer" -s ' . escapeshellarg($title)
+            . ' -d ' . escapeshellarg($desc) . ' -i ' . ($ok ? 'normal' : 'warning')
             . ' -l /Tools/FilesViewerTool > /dev/null 2>&1');
     }
 
@@ -155,119 +269,269 @@ final class FilesViewerWorker
         return ($i >= 3 ? rtrim(rtrim(number_format($v, 2, '.', ''), '0'), '.') : (string)round($v)) . ' ' . $u[$i];
     }
 
+    private static function measureAll(array $sources): ?array
+    {
+        @set_time_limit(0);
+        self::patch(['state' => 'running', 'op' => self::$op, 'bytes_total' => 0, 'bytes_done' => 0,
+                     'items_total' => 0, 'items_done' => 0, 'current' => '']);
+        $sizes = [];
+        foreach ($sources as $s) {
+            $sizes[$s] = self::measure((string)$s);
+            self::$bytesTotal += $sizes[$s][0];
+            self::$itemsTotal += $sizes[$s][1];
+        }
+        if (self::cancelled()) {
+            self::patch(['state' => 'cancelled']);
+            return null;
+        }
+        self::patch(['counted' => 0, 'bytes_total' => self::$bytesTotal, 'items_total' => self::$itemsTotal]);
+        return $sizes;
+    }
+
     private static function measure(string $path): array
     {
-        if (is_link($path)) return [0, 1];
+        self::$counted++;
+        if (microtime(true) - self::$lastFlush > 0.4) {
+            self::$lastFlush = microtime(true);
+            self::$halt = self::cancelled();
+            self::patch(['counted' => self::$counted]);
+        }
+        if (is_link($path)) return [0, isset(self::$perms['file']) ? 0 : 1];
         if (is_file($path)) return [(int)@filesize($path), 1];
-        if (!is_dir($path)) return [0, 0];
-        $b = 0; $n = 0;
-        foreach (scandir($path) ?: [] as $e) {
-            if ($e === '.' || $e === '..') continue;
+        $whole = self::$wipe || self::$perms;
+        if (!is_dir($path) || (self::$perms && !self::$perms['deep'])) return [0, $whole ? 1 : 0];
+        $b = 0; $n = $whole ? 1 : 0;
+        foreach (@scandir($path) ?: [] as $e) {
+            if (self::$halt) break;
+            if ($e === '.' || $e === '..' || self::skipsBin($path, $e)) continue;
             [$cb, $cn] = self::measure($path . '/' . $e);
             $b += $cb; $n += $cn;
         }
         return [$b, $n];
     }
 
+    private static function skipsBin(string $dir, string $e): bool
+    {
+        return $e === FilesViewerEndpoint::BIN_DIR && !self::$wipe && (self::$op !== 'move' || FilesViewerEndpoint::isShareRoot($dir));
+    }
+
     private static function processTop(string $src, string $dest, string $op, string $conflict, array $size): void
     {
         $base   = basename($src);
         $target = $dest . '/' . $base;
+        $move   = $op === 'move';
+
+        if (FilesViewerEndpoint::ontoItself($src, $target, $op, $conflict)) {
+            self::fail($src, 'already in that folder');
+            return;
+        }
 
         if (file_exists($target) || is_link($target)) {
             if ($conflict === 'skip')   return;
             if ($conflict === 'rename') $target = self::freeName($dest, $base);
         }
 
-        if ($op === 'move' && !file_exists($target) && self::sameDevice($src, $dest)) {
-            if (@rename($src, $target)) {
-                self::$bytesDone += $size[0];
-                self::$itemsDone += $size[1];
-                self::flush(true);
-                return;
-            }
-        }
-
-        if (is_dir($src) && !is_link($src)) {
-            self::copyDir($src, $target, $op === 'move', $conflict === 'overwrite');
-        } else {
-            self::copyOne($src, $target, $op === 'move');
-        }
-    }
-
-    private static function copyDir(string $src, string $target, bool $move, bool $overwrite): void
-    {
-        if (!is_dir($target)) { @mkdir($target, 0755, true); self::copyMeta($src, $target); }
-        foreach (scandir($src) ?: [] as $e) {
-            if ($e === '.' || $e === '..') continue;
-            if (self::cancelled()) return;
-            $cs = $src . '/' . $e;
-            $ct = $target . '/' . $e;
-            if (is_dir($cs) && !is_link($cs)) {
-                self::copyDir($cs, $ct, $move, $overwrite);
-            } else {
-                if ((file_exists($ct) || is_link($ct)) && !$overwrite) continue;
-                self::copyOne($cs, $ct, $move);
-            }
-        }
-        if ($move && !self::cancelled()) @rmdir($src);
-    }
-
-    private static function copyOne(string $src, string $target, bool $move): void
-    {
-        if (self::cancelled()) return;
-
-        if (is_link($src)) {
-            $t = @readlink($src);
-            if ($t !== false) {
-                if (file_exists($target) || is_link($target)) @unlink($target);
-                @symlink($t, $target);
-            }
-            if ($move) @unlink($src);
-            self::$itemsDone++;
-            self::flush();
+        $bin = !is_link($src) && FilesViewerEndpoint::isShareRoot($src) && is_dir($src . '/' . FilesViewerEndpoint::BIN_DIR);
+        if ($move && !$bin && !file_exists($target) && !is_link($target) && self::sameDevice($src, $dest) && @rename($src, $target)) {
+            self::$bytesDone += $size[0];
+            self::$itemsDone += $size[1];
+            self::flush(true);
             return;
         }
 
-        self::flush(true, basename($src));
-        $res = self::copyBytes($src, $target);
-        if ($res === 'cancelled') { @unlink($target); return; }
-        if ($res === 'failed')    { @unlink($target); self::$failed[] = basename($src) . ' - copy failed'; return; }
-
-        self::copyMeta($src, $target);
-        self::$itemsDone++;
-        if ($move) @unlink($src);
+        if (self::$xaTop) {
+            self::$xaOn  = self::hasAttrs(self::$xaTop);
+            self::$xaGot = self::attrs(self::$xaTop);
+            self::$xaTop = [];
+        }
+        $attrs = self::$xaGot[$src] ?? '';
+        if (is_dir($src) && !is_link($src)) {
+            self::copyDir($src, $target, $move, $conflict === 'overwrite', $attrs);
+        } else {
+            self::copyOne($src, $target, $move, $attrs);
+        }
     }
 
-    private static function copyBytes(string $src, string $target): string
+    private static function fail(string $src, string $why): bool
     {
-        $in = @fopen($src, 'rb');  if ($in === false) return 'failed';
-        $out = @fopen($target, 'wb'); if ($out === false) { fclose($in); return 'failed'; }
-        $res = 'ok';
+        self::$failed[] = basename($src) . ' - ' . $why;
+        return false;
+    }
+
+    private static function failedState(): array
+    {
+        return ['failed' => array_slice(self::$failed, 0, 40), 'failed_more' => max(0, count(self::$failed) - 40)];
+    }
+
+    private static function copyDir(string $src, string $target, bool $move, bool $overwrite, string $attrs): bool
+    {
+        $st    = @stat($src);
+        $names = @scandir($src);
+        if ($st === false || $names === false) return self::fail($src, 'cannot be read');
+        if (is_link($target) || (file_exists($target) && !is_dir($target))) return self::fail($src, 'something else has that name there');
+        $new = !is_dir($target);
+        if ($new) {
+            if (!@mkdir($target, 0755)) return self::fail($src, 'cannot create the folder');
+            self::copyMeta($st, $target);
+            if ($attrs !== '') self::$xaSet[$target] = $attrs;
+        } else {
+            FilesViewerEndpoint::tidy($target, self::$id);
+        }
+
+        $ok = true;
+        foreach (array_chunk(array_diff($names, ['.', '..']), self::XA_BATCH) as $set) {
+            $xa = self::attrs(array_map(static function ($e) use ($src) { return $src . '/' . $e; }, $set));
+            foreach ($set as $e) {
+                if (self::cancelled()) { $ok = false; break 2; }
+                $cs = $src . '/' . $e;
+                $ct = $target . '/' . $e;
+                if (self::skipsBin($src, $e)) {
+                    $ok = self::fail($src, $move ? 'its Recycle Bin stays, so the folder stays too' : 'its Recycle Bin was left out');
+                } elseif (is_dir($cs) && !is_link($cs)) {
+                    $ok = self::copyDir($cs, $ct, $move, $overwrite, $xa[$cs] ?? '') && $ok;
+                } elseif (!$overwrite && (file_exists($ct) || is_link($ct))) {
+                    $ok = self::fail($cs, 'the name is taken there');
+                } else {
+                    $ok = self::copyOne($cs, $ct, $move, $xa[$cs] ?? '') && $ok;
+                }
+            }
+        }
+        if ($new && is_dir($target)) @touch($target, $st['mtime']);
+        if (!$ok || !$move) return $ok;
+        return @rmdir($src) || self::fail($src, 'copied, but the original folder could not be removed');
+    }
+
+    private static function copyOne(string $src, string $target, bool $move, string $attrs): bool
+    {
+        if (self::cancelled()) return false;
+
+        $st = @lstat($src);
+        if ($st === false) return self::fail($src, 'cannot be read');
+        if (is_dir($target) && !is_link($target)) return self::fail($src, 'a folder has that name there');
+        self::flush(true, basename($src));
+
+        if ($move && self::sameDevice($src, dirname($target)) && @rename($src, $target)) {
+            if (self::sameInode($src, $target)) @unlink($src);
+            self::$bytesDone += is_link($target) ? 0 : (int)$st['size'];
+            self::$itemsDone++;
+            self::flush();
+            return true;
+        }
+
+        $tmp = dirname($target) . '/.fvcopy-' . self::$id . '.part';
+        self::$xDest = $tmp;
+        $why = is_link($src) ? self::copyLink($src, $tmp) : self::copyBytes($src, $tmp, $st);
+        if ($why === '' && $move && basename($src) === basename($target) && @lstat(dirname($src) . '/' . basename($tmp)) !== false) {
+            $why = 'already in that folder';
+        }
+        if ($why === '' && !@rename($tmp, $target)) $why = 'cannot replace what is there';
+        if ($why !== '') @unlink($tmp);
+        self::$xDest = '';
+        if ($why === 'cancelled') return false;
+        if ($why !== '') return self::fail($src, $why);
+
+        if ($attrs !== '') {
+            self::$xaSet[$target] = $attrs;
+            if (count(self::$xaSet) >= self::XA_BATCH || microtime(true) - self::$xaAt > 5) self::putAttrs();
+        }
+        self::$itemsDone++;
+        self::flush();
+        if (!$move) return true;
+
+        $now = @lstat($src);
+        if ($now === false || $now['size'] !== $st['size'] || $now['mtime'] !== $st['mtime']) {
+            return self::fail($src, 'changed while it was being moved, the original was kept');
+        }
+        return @unlink($src) || self::fail($src, 'copied, but the original could not be removed');
+    }
+
+    private static function copyLink(string $src, string $tmp): string
+    {
+        $to = @readlink($src);
+        return ($to !== false && @symlink($to, $tmp)) ? '' : 'the disk there cannot hold links';
+    }
+
+    private static function copyBytes(string $src, string $tmp, array $st): string
+    {
+        if (!is_file($src)) return 'not a regular file';
+        $in = @fopen($src, 'rb');
+        if ($in === false) return 'cannot be read';
+        $out = @fopen($tmp, 'xb');
+        if ($out === false) { fclose($in); return 'cannot write in that folder'; }
+
+        $why = ''; $got = 0;
         while (!feof($in)) {
-            if (self::cancelled()) { $res = 'cancelled'; break; }
-            $buf = fread($in, self::CHUNK);
-            if ($buf === false) { $res = 'failed'; break; }
-            if ($buf !== '') { fwrite($out, $buf); self::$bytesDone += strlen($buf); self::flush(); }
+            if (self::cancelled()) { $why = 'cancelled'; break; }
+            $buf = @fread($in, self::CHUNK);
+            if ($buf === false) { $why = 'read failed'; break; }
+            if ($buf === '') continue;
+            if (@fwrite($out, $buf) !== strlen($buf)) { $why = 'write failed, the disk may be full'; break; }
+            $got += strlen($buf);
+            self::$bytesDone += strlen($buf);
+            self::flush();
         }
         fclose($in); fclose($out);
-        if ($res === 'ok' && (int)@filesize($target) !== (int)@filesize($src)) $res = 'failed';
-        return $res;
+        if ($why === '') self::copyMeta($st, $tmp);
+        clearstatcache(true, $tmp);
+        if ($why === '' && $got < $st['size']) $why = 'read failed';
+        if ($why === '' && @filesize($tmp) !== $got) $why = 'write failed, the disk may be full';
+        return $why;
     }
 
-    private static function copyMeta(string $src, string $target): void
+    private static function copyMeta(array $st, string $target): void
     {
-        $st = @stat($src);
-        if ($st === false) return;
         @chmod($target, $st['mode'] & 07777);
         @chown($target, $st['uid']);
         @chgrp($target, $st['gid']);
+        @touch($target, $st['mtime']);
+    }
+
+    private const XA_BATCH = 200;
+
+    private static bool  $xaOn  = false;
+    private static array $xaTop = [];
+    private static array $xaGot = [];
+    private static array $xaSet = [];
+    private static float $xaAt  = 0.0;
+
+    private static function hasAttrs(array $paths): bool
+    {
+        $p = @proc_open(array_merge(['getfattr', '-R', '-P', '-h', '-m', FilesViewerEndpoint::XA_KEEP, '--absolute-names', '--'], $paths),
+                        [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $io);
+        if (!is_resource($p)) return false;
+        $any = false;
+        while (!$any && !feof($io[1]) && !self::cancelled()) {
+            $r = [$io[1]]; $w = $e = null;
+            if (@stream_select($r, $w, $e, 0, 400000)) $any = fgets($io[1]) !== false;
+        }
+        fclose($io[1]);
+        proc_terminate($p);
+        proc_close($p);
+        return $any;
+    }
+
+    private static function attrs(array $paths): array
+    {
+        return self::$xaOn ? FilesViewerEndpoint::readAttrs($paths) : [];
+    }
+
+    private static function putAttrs(): void
+    {
+        self::$xaAt = microtime(true);
+        if (self::$xaSet) FilesViewerEndpoint::writeAttrs(self::$xaSet);
+        self::$xaSet = [];
     }
 
     private static function sameDevice(string $a, string $dir): bool
     {
-        $sa = @stat($a); $sd = @stat($dir);
+        $sa = @lstat($a); $sd = @stat($dir);
         return $sa !== false && $sd !== false && $sa['dev'] === $sd['dev'];
+    }
+
+    private static function sameInode(string $a, string $b): bool
+    {
+        $sa = @lstat($a); $sb = @lstat($b);
+        return $sa !== false && $sb !== false && $sa['dev'] === $sb['dev'] && $sa['ino'] === $sb['ino'];
     }
 
     private static function freeName(string $dir, string $base): string
@@ -302,12 +566,14 @@ final class FilesViewerWorker
     }
 
     private const EXTRACT_RESERVE = 268435456;
+    private const X_SHORT         = 'the archive ended early';
 
     private static string $xDest   = '';
     private static string $xRoot   = '';
     private static array  $xBasis  = [];
     private static int    $xSkipped = 0;
     private static string $xError  = '';
+    private static bool   $xCut    = false;
 
     private static function extract(array $spec): void
     {
@@ -319,7 +585,7 @@ final class FilesViewerWorker
 
         if (FilesViewerEndpoint::safePath($archive, 'file') === null
             || FilesViewerEndpoint::safePath(dirname($dest), 'dir') === null
-            || strpos(basename($dest), '.fvextract-') !== 0
+            || basename($dest) !== '.fvextract-' . self::$id
             || FilesViewerEndpoint::safeName($name) === null
             || ($single !== '' && FilesViewerEndpoint::safeName($single) === null)
             || file_exists($dest) || is_link($dest)
@@ -365,16 +631,15 @@ final class FilesViewerWorker
         }
         self::$xDest = '';
         self::flush(true);
-        $failed = self::$failed;
-        if (count($failed) > 40) $failed = array_merge(array_slice($failed, 0, 40), ['and ' . (count($failed) - 40) . ' more']);
-        self::patch(['state' => 'done', 'current' => '', 'failed' => $failed, 'skipped' => self::$xSkipped,
+        self::patch(['state' => 'done', 'current' => '', 'skipped' => self::$xSkipped,
                      'items_total' => max(self::$itemsTotal, self::$itemsDone), 'bytes_total' => max(self::$bytesTotal, self::$bytesDone),
-                     'name' => basename($final), 'is_dir' => is_dir($final)]);
+                     'name' => basename($final), 'is_dir' => is_dir($final), 'cut' => self::$xCut] + self::failedState());
         self::notify('done', basename($final));
     }
 
     private static $cOut   = null;
     private static ?FilesViewerZip $cZip = null;
+    private static $cGz    = null;
     private static string $cPart  = '';
     private static array  $cBasis = [];
     private static int    $cSkipped = 0;
@@ -394,41 +659,36 @@ final class FilesViewerWorker
             return;
         }
         foreach ($sources as $src) {
-            if (FilesViewerEndpoint::safePath((string)$src) === null || dirname((string)$src) !== $parent) {
+            if (FilesViewerEndpoint::safeEntry((string)$src) === null || dirname((string)$src) !== $parent) {
                 self::patch(['state' => 'error', 'message' => 'bad job spec']);
                 return;
             }
         }
 
-        @set_time_limit(0);
-        foreach ($sources as $src) {
-            [$b, $n] = self::measure((string)$src);
-            self::$bytesTotal += $b; self::$itemsTotal += $n;
-        }
-        self::patch(['state' => 'running', 'op' => 'compress', 'bytes_total' => self::$bytesTotal,
-                     'bytes_done' => 0, 'items_total' => self::$itemsTotal, 'items_done' => 0, 'current' => '']);
+        if (self::measureAll($sources) === null) return;
 
         if (!self::roomFor(self::$bytesTotal, $parent)) {
             self::patch(['state' => 'error', 'message' => self::$xError, 'current' => '']);
             return;
         }
 
-        self::$cPart  = $parent . '/.fvcompress-' . getmypid() . '.part';
+        self::$cPart  = $parent . '/.fvcompress-' . self::$id . '.part';
         self::$cBasis = @stat($parent) ?: [];
-        self::$cOut   = ($fmt === 'zip') ? @fopen(self::$cPart, 'wb') : @gzopen(self::$cPart, 'wb6');
+        self::$cOut   = @fopen(self::$cPart, 'wb');
         if (self::$cOut === false) {
             self::patch(['state' => 'error', 'message' => 'cannot write in this folder', 'current' => '']);
             return;
         }
         self::$xDest = self::$cPart;
         if ($fmt === 'zip') self::$cZip = new FilesViewerZip(static function (string $buf): bool { return self::cWrite($buf, 'zip'); });
+        else self::$cGz = deflate_init(ZLIB_ENCODING_GZIP, ['level' => 6]);
 
         $ok = true;
         foreach ($sources as $src) {
             if (!self::packTree((string)$src, basename((string)$src), $fmt)) { $ok = false; break; }
         }
         if ($ok) $ok = ($fmt === 'zip') ? self::$cZip->finish() : self::tarFinish();
-        if ($fmt === 'zip') fclose(self::$cOut); else gzclose(self::$cOut);
+        fclose(self::$cOut);
         if ($fmt === 'zip' && self::$cZip->error !== '') self::$xError = self::$cZip->error;
 
         if (self::cancelled() || !$ok) {
@@ -450,9 +710,7 @@ final class FilesViewerWorker
         if (self::$cBasis) { @chown($dest, self::$cBasis['uid']); @chgrp($dest, self::$cBasis['gid']); @chmod($dest, self::$cBasis['mode'] & 0666); }
         self::$xDest = '';
         self::flush(true);
-        $failed = self::$failed;
-        if (count($failed) > 40) $failed = array_merge(array_slice($failed, 0, 40), ['and ' . (count($failed) - 40) . ' more']);
-        self::patch(['state' => 'done', 'current' => '', 'failed' => $failed, 'skipped' => self::$cSkipped, 'name' => basename($dest)]);
+        self::patch(['state' => 'done', 'current' => '', 'skipped' => self::$cSkipped, 'name' => basename($dest)] + self::failedState());
         self::notify('done', basename($dest));
     }
 
@@ -468,6 +726,7 @@ final class FilesViewerWorker
             if ($names === false) { self::$failed[] = $rel . ' - cannot read'; return true; }
             foreach ($names as $e) {
                 if ($e === '.' || $e === '..') continue;
+                if (self::skipsBin($path, $e)) { self::$failed[] = $rel . ' - its Recycle Bin was left out'; continue; }
                 if (!self::packTree($path . '/' . $e, $rel . '/' . $e, $fmt)) return false;
             }
             return true;
@@ -492,11 +751,10 @@ final class FilesViewerWorker
         });
     }
 
-    private static function cWrite(string $buf, string $fmt): bool
+    private static function cWrite(string $buf, string $fmt, int $flush = ZLIB_NO_FLUSH): bool
     {
-        if ($buf === '') return true;
-        $n = ($fmt === 'zip') ? fwrite(self::$cOut, $buf) : gzwrite(self::$cOut, $buf);
-        if ($n !== strlen($buf)) { self::$xError = 'write failed, the disk may be full'; return false; }
+        if ($fmt !== 'zip') $buf = deflate_add(self::$cGz, $buf, $flush);
+        if (@fwrite(self::$cOut, $buf) !== strlen($buf)) { self::$xError = 'write failed, the disk may be full'; return false; }
         return true;
     }
 
@@ -552,7 +810,7 @@ final class FilesViewerWorker
 
     private static function tarFinish(): bool
     {
-        return self::cWrite(str_repeat("\0", 1024), 'tgz');
+        return self::cWrite(str_repeat("\0", 1024), 'tgz', ZLIB_FINISH);
     }
 
     private static function settleExtract(string $tmp, string $name, string $single): ?string
@@ -611,22 +869,26 @@ final class FilesViewerWorker
         return true;
     }
 
-    private static function writeEntry(string $path, $in, int $size, int $mtime): bool
+    private static function writeEntry(string $path, $in, int $size, int $mtime, ?int $crc = null): bool
     {
         if (!self::roomFor($size)) return false;
         $out = @fopen($path, 'wb');
         if ($out === false) { self::$failed[] = basename($path) . ' - cannot write'; return self::drain($in, $size); }
-        $left = $size; $ok = true;
+        $left = $size; $ok = true; $sum = hash_init('crc32b');
         while ($left > 0) {
             if (self::cancelled()) { $ok = false; break; }
-            $buf = fread($in, min(self::CHUNK, $left));
-            if ($buf === false || $buf === '') { self::$xError = 'the archive ended early'; $ok = false; break; }
-            fwrite($out, $buf);
+            $buf = @fread($in, min(self::CHUNK, $left));
+            if ($buf === false || $buf === '') { self::$xError = self::X_SHORT; $ok = false; break; }
+            if (@fwrite($out, $buf) !== strlen($buf)) { self::$xError = 'write failed, the disk may be full'; $ok = false; break; }
+            if ($crc !== null) hash_update($sum, $buf);
             $left -= strlen($buf);
             self::$bytesDone += strlen($buf);
             self::flush();
         }
         fclose($out);
+        clearstatcache(true, $path);
+        if ($ok && @filesize($path) !== $size) { self::$xError = 'write failed, the disk may be full'; $ok = false; }
+        if ($ok && $crc !== null && hexdec(hash_final($sum)) !== $crc) { self::$xError = self::X_SHORT; $ok = false; }
         if (!$ok) { @unlink($path); return false; }
         @chown($path, self::$xBasis['uid']); @chgrp($path, self::$xBasis['gid']); @chmod($path, self::$xBasis['mode'] & 0666);
         if ($mtime > 0) @touch($path, $mtime);
@@ -638,7 +900,7 @@ final class FilesViewerWorker
     {
         while ($size > 0) {
             $buf = fread($in, min(self::CHUNK, $size));
-            if ($buf === false || $buf === '') { self::$xError = 'the archive ended early'; return false; }
+            if ($buf === false || $buf === '') { self::$xError = self::X_SHORT; return false; }
             $size -= strlen($buf);
         }
         return true;
@@ -672,8 +934,9 @@ final class FilesViewerWorker
 
             $in = $z->getStreamIndex($i);
             if ($in === false) { self::$failed[] = $name . ' - cannot read, encrypted or damaged'; continue; }
-            $ok = self::writeEntry($target, $in, (int)$st['size'], (int)$st['mtime']);
+            $ok = self::writeEntry($target, $in, (int)$st['size'], (int)$st['mtime'], (int)$st['crc']);
             fclose($in);
+            if (!$ok && self::$xError === self::X_SHORT) { self::$xError = ''; self::$failed[] = $name . ' - cannot read, encrypted or damaged'; continue; }
             if (!$ok) { $z->close(); return false; }
         }
         $z->close();
@@ -683,18 +946,17 @@ final class FilesViewerWorker
     private static function tarOpen(string $archive, string $fmt)
     {
         if ($fmt === 'tar') return @fopen($archive, 'rb');
-        if ($fmt === 'tgz' && function_exists('gzopen')) return @gzopen($archive, 'rb');
         $tool = ['tgz' => 'gzip', 'tbz2' => 'bzip2', 'txz' => 'xz'][$fmt] ?? '';
         if ($tool === '') return false;
         return @popen($tool . ' -dc -- ' . escapeshellarg($archive), 'r');
     }
 
-    private static function readExact($in, int $n): ?string
+    private static function readUpTo($in, int $n): string
     {
         $buf = '';
         while (strlen($buf) < $n) {
             $c = fread($in, $n - strlen($buf));
-            if ($c === false || $c === '') return null;
+            if ($c === false || $c === '') break;
             $buf .= $c;
         }
         return $buf;
@@ -720,8 +982,9 @@ final class FilesViewerWorker
         $ok = true; $longName = null; $pax = []; $zeros = 0; $any = false;
         while (true) {
             if (self::cancelled()) { $ok = false; break; }
-            $hdr = self::readExact($in, 512);
-            if ($hdr === null) { if (!$any) { self::$xError = 'not a tar archive, or damaged'; $ok = false; } break; }
+            $hdr = self::readUpTo($in, 512);
+            if ($hdr === '' && ($any || $zeros)) { self::$xCut = $zeros === 0; break; }
+            if (strlen($hdr) < 512) { self::$xError = $any ? self::X_SHORT : 'not a tar archive, or damaged'; $ok = false; break; }
             if (trim($hdr, "\0") === '') { if (++$zeros >= 2) break; continue; }
             $zeros = 0;
 
@@ -745,8 +1008,8 @@ final class FilesViewerWorker
 
             if ($type === 'L' || $type === 'x') {
                 if ($size > 1048576) { self::$xError = 'not a tar archive, or damaged'; $ok = false; break; }
-                $data = self::readExact($in, $size + $pad);
-                if ($data === null) { self::$xError = 'the archive ended early'; $ok = false; break; }
+                $data = self::readUpTo($in, $size + $pad);
+                if (strlen($data) < $size + $pad) { self::$xError = self::X_SHORT; $ok = false; break; }
                 $data = substr($data, 0, $size);
                 if ($type === 'L') { $longName = rtrim($data, "\0"); continue; }
                 foreach (explode("\n", $data) as $rec) {
@@ -777,9 +1040,10 @@ final class FilesViewerWorker
             if ($pad > 0 && !self::drain($in, $pad)) { $ok = false; break; }
         }
 
-        if ($fmt === 'tar') fclose($in);
-        elseif ($fmt === 'tgz' && function_exists('gzopen')) gzclose($in);
-        else pclose($in);
+        if ($fmt === 'tar') { fclose($in); return $ok; }
+        while ($ok && !feof($in) && !self::cancelled()) fread($in, self::CHUNK);
+        $rc = pclose($in);
+        if ($ok && $rc !== 0 && !($fmt === 'tgz' && $rc === 2)) { self::$xError = 'the archive is damaged or was cut short'; $ok = false; }
         return $ok;
     }
 

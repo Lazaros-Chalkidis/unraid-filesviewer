@@ -1,6 +1,75 @@
 
 # Files Viewer
 
+## Version 2026.12.25
+
+### Added
+- Copy, and Move to another disk, bring along the extended attributes of files and folders, such as Finder tags and File Integrity checksums, when the disk there can hold them
+- Spanish and Italian translations, next to German, Greek and French
+- Button labels under Appearance in the settings, icons only or icons and words. With icons only, a small popup gives the word when the pointer is on a button, and on a grey one also the reason
+- A link to the forum thread, at the bottom of the settings and in the credits
+
+### Changed
+- The bar at the top of the tool shows icons only. Icons and words under Button labels brings the old look back
+- The translations come with the plugin, so it follows the language set in Unraid with nothing else to install. The error messages and the notifications are translated too
+- Copying, compressing or downloading a whole share leaves its Recycle Bin out, so what you deleted no longer goes along. Moving a share leaves the bin where it is, and the folder with it, so everything in the bin can still come back
+- The settings and the guide say that the Recycle Bin goes on emptying itself while it is switched off, after the days you set
+- A permanent delete, emptying the Recycle Bin, Owner, Permission and Unraid defaults show how far they are and can be cancelled when they take a while, and one that runs longer than a minute ends with a notification. A short one closes by itself as before
+- With a filter on, the buttons act only on the ticked items you see. The ones the filter hides stay ticked, and count again when you clear it
+- The log names every item of a copy, move, delete, restore or change of owner or permissions, and says how the job ended
+
+### Fixed
+- Copy or Move with Overwrite into the folder an item was already in emptied the file, or removed it, and reported success. The plugin says the item is already there now, and leaves it alone
+- The same happened between /mnt/user and a disk or pool, which show the same files under two paths, and between hard links of one file. A move from one to the other inside the same share is refused now. To change the disk, start from the disk the item is on
+- Overwrite wrote straight over the old file, so a cancel, a full disk or a read error lost it. The new file is written next to it now and takes its place only when it is complete
+- Actions on a ticked link reached what the link points to. Rename, Move, Copy and Delete act on the link itself now, Compress, Owner, Permission and Unraid defaults leave links alone, and a broken link can be deleted or renamed
+- With the Recycle Bin on, deleting a link to a whole share deleted the share for good. Only the link goes now, and it goes to the bin
+- When the Recycle Bin had been switched off while the page was open, a delete that promised the bin was permanent. Nothing is deleted now, and the dialog asks again
+- Items with two dots in a row in their name, such as "Once Upon a Time... in Hollywood (2019)", went into the Recycle Bin and could not be restored
+- All shares in the Recycle Bin had no Restore for anything deleted on a disk or a pool, or in a share with Exclusive access. An entry can be restored from any place that shows it now
+- Deleting something called meta.json at the top of a share lost it. Restore put a file of the Recycle Bin in its place
+- On a full disk, items went into the Recycle Bin without a name and without a way back. Nothing is deleted now when the bin cannot be written, and entries like that from older versions can be restored
+- A folder was still removed from its old place when part of it could not be moved, and empty folders and links were lost. What cannot be moved stays where it is and is listed at the end
+- An upload that filled the disk left a cut file and counted as done, and with Overwrite it replaced the good one. So did Extract inside a user share, and Compress when only the last part of a tar.gz did not fit. They fail now and leave what was there
+- The message at the end of an upload, with the list of files that failed, disappeared at once unless the folder list was open
+- A tar cut short, such as half a download, could end as done with files missing. Extract refuses it now, or warns when it cannot tell. A damaged file inside a zip is named and left out, before it came out broken without a word
+- Files whose names differ only in a space at the start or the end became one when extracted or uploaded. Every name stays as it is now
+- The clean-up of temporary files went by the start of the name, so it could remove a folder or file of yours. It goes by the exact name now, and leaves the files of a job that is running
+- The installer changed the owner and permissions of every folder called .RecycleBin, and the daily clean-up removed empty ones. Only the bins of this plugin are touched now
+- Owner and Permission on a whole share, with everything inside, reached into its Recycle Bin and could open it to everyone. They stay out of it now
+- Deleting another file while one was open in the editor closed the editor and lost the text that was not saved. The editor stays open now, also after Rename, Create, Copy and Move, and the result of a copy stays on screen
+- Save wrote over a change another program had made in the same second. Pressing Ctrl+S twice could keep the older text, or warn about a change that was your own
+- The editor changed Windows line endings to Unix ones on Save
+- In a window of ordinary height, Edit opened with the first lines of the file hidden, or with the status line out of sight. The editor fills the pane now and all of it shows
+- The Find bar of the editor was open from the start, its close button and Esc did nothing, and it gave no count until Find or Ctrl+F was pressed. It opens with Find now, and closes
+- Find in the editor counted the matches without showing where they are. The current one is marked in the text now, and the text moves to it, sideways too
+- Folders with more than 5000 items missed whatever comes late in the alphabet, folders too, and the filter and the sorting did not know about it. Both look at the whole folder now, a search result or a favourite there opens, and the window of Copy and Move lists every folder
+- Copy here and Move here could use the previous folder while the next one was still loading. The button waits for the folder now
+- Copy, and Move to another disk, put the time of the copy on every file and folder. They keep their own date now
+- A pipe inside a folder hung the copy or the move for good. It is skipped and listed now
+- Cancel on an upload could hang, and left hidden files behind. It always ends now, and removes the files that had arrived only in part
+- A job that could not start, or was stopped by the server, left its window waiting for good. It says what happened now, and a network that drops for a moment does no harm
+- Cancel works while a copy, a move or a compress is still measuring
+- When the network failed during a save, a delete or any other action, its button stayed grey without a word
+- The clean-up of the Recycle Bin looked at every disk at 04:30 each night and woke the ones that slept, also with the bin switched off. It looks at a disk once a day now, only while the disk is awake, and deletes from the array only while parity is awake too
+- Owner, Permission and Unraid defaults on a folder with very many files could end with an error while the change went on behind it
+- Save in the editor lost the extended attributes of the file
+- After a share was renamed, nothing in its Recycle Bin could be restored. It goes back into the share under its new name now
+- Closing the page in the middle of an upload left a hidden file with the part that had arrived. It is removed now, and also when the browser crashed or the network went away
+- On a server where Display Settings were never saved, which Unraid shows in white, the plugin used its dark colours and the names of the files could not be read
+- The grey texts, such as the descriptions in the settings and the headings of the list, were too pale to read in every theme. In the Gray theme the values chosen in the settings could hardly be read either
+- In the light themes the links in a Markdown file and the blue words and symbols on buttons were too pale to read, a link in the credits disappeared under the pointer, and tables and font previews had a dark background
+- Many coloured words were hard to read too: on the red and blue buttons, on the file icons, in the empty fields and on Apply, Reset to Defaults and OK in the settings, and in the light themes also the words of the top bar and the colours of code
+- The message after Reset to Defaults had a title nobody could see in the light themes, and in the Azure theme its OK, the one of the credits and the red button that closes a file went blank under the pointer
+- The amber messages on the page and in the dialogs were too pale to read in the light themes
+- Quotes in a Markdown file could not be read in the Black and Gray themes
+- Spreadsheets had no lines between the cells
+- A folder or a file could show two sizes, such as 1.37 TB in the list and 1.2 TB in Space. The Recycle Bin, uploads and the progress of a job counted like Space. All of them count like the list now, which is how Unraid does it
+- In a narrow window the bar above the file lost its last buttons, the red one that closes the file among them, and on a phone almost all of them. The buttons drop their labels when these do not fit, and take a second line when that is not enough
+- On a phone the hidden folder list left an empty space above the files
+- Every start of the server wrote the settings to the flash drive again, and the packages of older versions stayed there. The settings are written only when they change now, and an update removes the old package
+- The package gave four system folders to another owner. They belong to root again
+
 ## Version 2026.11.09
 
 ### Added

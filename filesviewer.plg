@@ -2,12 +2,12 @@
 <!DOCTYPE PLUGIN [
  <!ENTITY name      "filesviewer">
  <!ENTITY author    "Lazaros Chalkidis">
- <!ENTITY version   "2026.12.25">
+ <!ENTITY version   "2026.12.28">
  <!ENTITY branch    "main">
  <!ENTITY gitURL    "https://github.com/Lazaros-Chalkidis/unraid-filesviewer">
  <!ENTITY pluginURL "&gitURL;/releases/download/&version;/&name;-&version;.txz">
  <!ENTITY selfURL   "https://raw.githubusercontent.com/Lazaros-Chalkidis/unraid-filesviewer/&branch;/&name;.plg">
- <!ENTITY md5       "a5b88788176072e8c05a8a61c16d16b6">
+ <!ENTITY md5       "2146384acd6ace2bf91070434e9aa49a">
  <!ENTITY launch    "Settings/FilesViewerSettings">
 ]>
 
@@ -27,6 +27,15 @@ A file browser and manager. Previews files and manages daily tasks. Deletes file
 <![CDATA[
 
 # Files Viewer
+
+## Version 2026.12.28
+
+### Added
+- Russian, Swedish, Portuguese and Chinese translations. Portuguese comes in two versions, for Portugal and for Brazil, and so does Chinese, simplified and traditional
+
+### Fixed
+- Under Open in, the settings named a pencil as the icon that turns editing on. It is the eye, which becomes a pencil while editing is on
+- In a narrow window or on a phone the Recycle Bin left no room for the names and, in most languages, cut off Delete forever. The buttons go under the name now when they do not fit next to it
 
 ## Version 2026.12.25
 

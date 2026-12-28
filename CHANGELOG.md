@@ -1,6 +1,15 @@
 
 # Files Viewer
 
+## Version 2026.12.28
+
+### Added
+- Russian, Swedish, Portuguese and Chinese translations. Portuguese comes in two versions, for Portugal and for Brazil, and so does Chinese, simplified and traditional
+
+### Fixed
+- Under Open in, the settings named a pencil as the icon that turns editing on. It is the eye, which becomes a pencil while editing is on
+- In a narrow window or on a phone the Recycle Bin left no room for the names and, in most languages, cut off Delete forever. The buttons go under the name now when they do not fit next to it
+
 ## Version 2026.12.25
 
 ### Added

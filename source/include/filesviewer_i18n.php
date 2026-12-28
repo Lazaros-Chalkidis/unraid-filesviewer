@@ -19,7 +19,7 @@ function fv_i18n_init($locale): string
 
     $fv_messages = array_filter($all, 'is_string');
     $fv_locale   = $locale;
-    return substr($locale, 0, strpos($locale, '_'));
+    return strtr($locale, '_', '-');
 }
 
 function fv_fill(string $text, array $params): string

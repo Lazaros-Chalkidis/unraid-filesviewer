@@ -224,7 +224,7 @@ window.fvI18nMessages = {
     "Editing": "Bearbeitung",
     "editing": "Bearbeitung",
     "Editing on - click for preview only": "Bearbeitung an - klicken für nur Vorschau",
-    "Editing opens the tool with the write actions already live. Preview only keeps them behind the pencil at the top right until you click it": "Mit Bearbeitung startet das Werkzeug mit bereits aktiven Schreibaktionen. Mit Nur Vorschau bleiben sie hinter dem Stift oben rechts, bis du darauf klickst",
+    "Editing opens the tool with the write actions already live. Preview only keeps them behind the eye icon at the top right until you click it": "Mit Bearbeitung startet das Werkzeug mit bereits aktiven Schreibaktionen. Mit Nur Vorschau bleiben sie hinter dem Augensymbol oben rechts, bis du darauf klickst",
     "Empty": "Leeren",
     "Empty Recycle Bin": "Papierkorb leeren",
     "Enabled": "Aktiviert",

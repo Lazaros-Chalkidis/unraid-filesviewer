@@ -61,6 +61,12 @@ if [[ "$CHANGES_BLOCK" == *"]]>"* ]]; then
     echo "Note: a ]]> in CHANGELOG.md was broken up before going into the plg."
 fi
 
+CHANGELOG_TITLE="$(grep -m1 -oE '^# +[A-Za-z ]+' CHANGELOG.md | awk '{print $2, $3}' || true)"
+if [[ "$CHANGELOG_TITLE" != "Files Viewer" ]]; then
+    echo "CHANGELOG.md title is ${CHANGELOG_TITLE:-missing}, this build is Files Viewer."
+    exit 1
+fi
+
 CHANGELOG_TOP="$(grep -m1 -oE '^## Version [0-9]{4}\.[0-9]{2}\.[0-9]{2}[a-z]?' CHANGELOG.md | awk '{print $3}' || true)"
 if [[ "$BRANCH" == "main" && "$CHANGELOG_TOP" != "${BASE_VERSION}${LETTER_SUFFIX}" ]]; then
     echo "CHANGELOG.md top entry is ${CHANGELOG_TOP:-missing}, this build is ${BASE_VERSION}${LETTER_SUFFIX}."

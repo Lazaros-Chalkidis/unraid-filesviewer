@@ -60,15 +60,17 @@ It previews the common types in place: images, text and code with syntax highlig
 - Checksum: SHA256, SHA1, MD5 or SHA512 of the open or ticked file, computed in the background with progress and Cancel, with copy and a field that checks a pasted checksum against it
 - Remembers your place: Reopens at the folder you were last browsing, which you can turn off
 - Theme-aware: Follows the active Unraid theme, with its own palette for each of Black, White, Azure and Gray rather than one light and one dark. A custom theme that restyles the GUI without changing the theme setting can leave the page light on a dark screen, so the Palette setting locks it to dark or light
-- Translated: The pages, the messages and the notifications follow the language set in Unraid. German, Greek, Spanish, French and Italian come with the plugin, see Languages below
+- Translated: The pages, the messages and the notifications follow the language set in Unraid. Eleven translations come with the plugin, see Languages below
 - Settings Page: Standalone settings at Settings > Files Viewer Settings with browser-native form submission
 
 ## Languages
 
-The plugin follows the language set in Display Settings. German, Greek, Spanish,
-French and Italian come with it, and any other language shows the English text.
-Each one is a single file in [source/languages/](source/languages/), with the
-English text on the left and the translation on the right.
+The plugin follows the language set in Display Settings. It comes with German,
+Greek, Spanish, French, Italian, Portuguese, Brazilian Portuguese, Russian,
+Swedish, Simplified Chinese and Traditional Chinese, and any other language shows
+the English text. Each one is a single file in
+[source/languages/](source/languages/), with the English text on the left and the
+translation on the right.
 
 To add a language, run `python3 tools/strings.py --new nl_NL` with the code
 Unraid uses for it, and translate the right side of the new file. Words in braces,
@@ -337,7 +339,13 @@ unraid-filesviewer/
 │   │   ├── el_GR.js
 │   │   ├── es_ES.js
 │   │   ├── fr_FR.js
-│   │   └── it_IT.js
+│   │   ├── it_IT.js
+│   │   ├── pt_BR.js
+│   │   ├── pt_PT.js
+│   │   ├── ru_RU.js
+│   │   ├── sv_SE.js
+│   │   ├── zh_CN.js
+│   │   └── zh_TW.js
 │   ├── FilesViewerTool.page
 │   ├── FilesViewerSettings.page
 │   ├── FilesViewerButton.page

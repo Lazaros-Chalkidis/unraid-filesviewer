@@ -242,7 +242,7 @@
             if (!info) return;
             if (!d || !d.ok) { modalError(ov, (d && d.error) || T('Could not read the items.')); modalBusy(ov, true); return; }
             info.textContent = (paths.length === 1 ? T('1 item') : T('{count} items', { count: paths.length })) + ' \u00b7 ' +
-                (d.files === 1 ? T('1 file') : T('{count} files', { count: d.files })) + ', ' +
+                (d.files === 1 ? T('1 file') : T('{count} files', { count: d.files })) + ' \u00b7 ' +
                 (d.capped ? T('more than {size}', { size: formatBytes(d.bytes) }) : formatBytes(d.bytes));
         }).catch(function () {});
     }

@@ -224,7 +224,7 @@ window.fvI18nMessages = {
     "Editing": "Modifica",
     "editing": "modifica",
     "Editing on - click for preview only": "Modifica attiva - fai clic per la sola anteprima",
-    "Editing opens the tool with the write actions already live. Preview only keeps them behind the pencil at the top right until you click it": "Con Modifica lo strumento si apre con le azioni di scrittura già attive. Con Solo anteprima restano dietro la matita in alto a destra finché non la premi",
+    "Editing opens the tool with the write actions already live. Preview only keeps them behind the eye icon at the top right until you click it": "Con Modifica lo strumento si apre con le azioni di scrittura già attive. Con Solo anteprima restano dietro l’icona dell’occhio in alto a destra finché non la premi",
     "Empty": "Svuota",
     "Empty Recycle Bin": "Svuota Cestino",
     "Enabled": "Abilitato",

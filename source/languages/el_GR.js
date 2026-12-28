@@ -224,7 +224,7 @@ window.fvI18nMessages = {
     "Editing": "Επεξεργασία",
     "editing": "επεξεργασία",
     "Editing on - click for preview only": "Επεξεργασία ενεργή - κλικ για μόνο προεπισκόπηση",
-    "Editing opens the tool with the write actions already live. Preview only keeps them behind the pencil at the top right until you click it": "Με Επεξεργασία το εργαλείο ανοίγει με τις ενέργειες εγγραφής ήδη ενεργές. Με Μόνο προεπισκόπηση μένουν πίσω από το μολύβι πάνω δεξιά μέχρι να το πατήσετε",
+    "Editing opens the tool with the write actions already live. Preview only keeps them behind the eye icon at the top right until you click it": "Με Επεξεργασία το εργαλείο ανοίγει με τις ενέργειες εγγραφής ήδη ενεργές. Με Μόνο προεπισκόπηση μένουν πίσω από το εικονίδιο με το μάτι πάνω δεξιά μέχρι να το πατήσετε",
     "Empty": "Άδειασμα",
     "Empty Recycle Bin": "Άδειασμα Κάδου Ανακύκλωσης",
     "Enabled": "Ενεργό",

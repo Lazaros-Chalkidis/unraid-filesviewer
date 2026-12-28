@@ -224,7 +224,7 @@ window.fvI18nMessages = {
     "Editing": "Edición",
     "editing": "edición",
     "Editing on - click for preview only": "Edición activada - haz clic para solo vista previa",
-    "Editing opens the tool with the write actions already live. Preview only keeps them behind the pencil at the top right until you click it": "Con Edición, la herramienta se abre con las acciones de escritura ya activas. Con Solo vista previa quedan tras el lápiz de arriba a la derecha hasta que lo pulses",
+    "Editing opens the tool with the write actions already live. Preview only keeps them behind the eye icon at the top right until you click it": "Con Edición, la herramienta se abre con las acciones de escritura ya activas. Con Solo vista previa quedan tras el icono del ojo, arriba a la derecha, hasta que lo pulses",
     "Empty": "Vaciar",
     "Empty Recycle Bin": "Vaciar Papelera de reciclaje",
     "Enabled": "Activado",

@@ -193,7 +193,7 @@ $toggleShow = function($name, $val, $default = '1') use ($toggle) {
         <div class="fv-r-label"><?=fv_e('Open in')?></div>
         <div class="fv-r-field">
           <?= $toggle('FV_EDIT_DEFAULT', $cfg['FV_EDIT_DEFAULT'], '0', fv_t('Editing'), fv_t('Preview only')) ?>
-          <span class="fv-r-desc"><?=fv_e('Editing opens the tool with the write actions already live. Preview only keeps them behind the pencil at the top right until you click it')?></span>
+          <span class="fv-r-desc"><?=fv_e('Editing opens the tool with the write actions already live. Preview only keeps them behind the eye icon at the top right until you click it')?></span>
         </div>
       </div>
 
